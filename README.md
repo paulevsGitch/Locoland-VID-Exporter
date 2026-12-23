@@ -10,6 +10,12 @@ Based on **AS1 VID Exporter** made by **Romalu86**: https://www.moddb.com/games/
 <img src="permission.png" alt="Описание" width="75%">
 </p>
 
+**Blender UI:**
+
+<p align="center">
+<img src="usage.png" alt="Описание" width="75%">
+</p>
+
 ## Installation
 
 1. Download the latest ZIP (source code button) release from [releases section]("https://github.com/paulevsGitch/Locoland-VID-Exporter/releases")
