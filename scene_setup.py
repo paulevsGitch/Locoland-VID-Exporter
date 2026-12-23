@@ -1,0 +1,814 @@
+# SPDX-License-Identifier: MIT
+"""Camera, compact lighting rig and export-object utilities for Locoland VID exports."""
+from __future__ import annotations
+
+import math
+
+# Existing scenes may still contain the historical DummyCameraLight name.
+# Only an Empty with that name is migrated; Blender Light objects are never used
+# or modified by the camera rig.
+CAMERA_PIVOT_NAME = "LocolandCameraPivot"
+LEGACY_CAMERA_BACKGROUND_OBJECT_NAME = "Locoland Camera Background"
+LEGACY_CAMERA_PIVOT_NAME = "DummyCameraLight"
+SUN_LIGHT_NAME = "Locoland Sun"
+LEGACY_LIGHT_OBJECT_NAMES = (
+    "Camera Light0",
+    "Camera Light0.Target",
+    "Sky01",
+    "AS1VID_FillLight",
+    "AS1VID_RimLight",
+    "AS1VID_HemisphereBounce",
+    "AS1VID_SideBounce",
+    "Direct01",
+    "Direct01.Target",
+    "Dummy Light Example",
+)
+HELPER_OBJECT_NAMES = {
+    CAMERA_PIVOT_NAME,
+    LEGACY_CAMERA_PIVOT_NAME,
+    "Camera (Game) render",
+    "Camera (Game) render.Target",
+    "Camera Perspective",
+    "Camera Perspective.Target",
+    "Direct01",
+    "Direct01.Target",
+    SUN_LIGHT_NAME,
+    *LEGACY_LIGHT_OBJECT_NAMES,
+    "LinkDot",
+}
+
+RIG_COLLECTION_NAME = "Locoland Export Rig"
+LEGACY_RIG_COLLECTION_NAME = "AS1 VID Export Rig"
+MODEL_COLLECTION_NAME = "AS1 VID Export Model"
+OBJECT_ROOT_NAME = "AS1VID_ObjectRoot"
+
+MAX_TEMPLATE_PIVOT_LOCATION = (0.0, 0.0, 0.0)
+MAX_TEMPLATE_CLIP_START = 0.01
+MAX_TEMPLATE_CLIP_END = 500.0
+LOCOLAND_CAMERA_ORTHO_SCALE = 5.0
+
+RENDERABLE_MODEL_TYPES = {"MESH", "CURVE", "SURFACE", "META", "FONT"}
+
+def apply_as1_render_setup(context):
+    """Apply export resolution and transparent-film settings."""
+    scene = context.scene
+    settings = getattr(scene, "as1_vid_export", None)
+    scene.render.resolution_x = int(getattr(settings, "render_width", 120)) if settings is not None else 120
+    scene.render.resolution_y = int(getattr(settings, "render_height", 120)) if settings is not None else 120
+    scene.render.resolution_percentage = 100
+    # Preserve the user's render engine and existing scene configuration.
+    scene.render.film_transparent = True
+    try:
+        scene.render.use_motion_blur = False
+    except Exception:
+        pass
+    return scene
+
+def _ensure_collection(context, name="AS1 VID Export"):
+    """Find or create a collection, migrating the previous rig name when needed."""
+    import bpy
+    coll = bpy.data.collections.get(name)
+    if coll is None and name == RIG_COLLECTION_NAME:
+        legacy = bpy.data.collections.get(LEGACY_RIG_COLLECTION_NAME)
+        if legacy is not None:
+            legacy.name = RIG_COLLECTION_NAME
+            coll = legacy
+    if coll is None:
+        coll = bpy.data.collections.new(name)
+        context.scene.collection.children.link(coll)
+    return coll
+
+def _link_to_collection(obj, coll):
+    if obj.name not in {o.name for o in coll.objects}:
+        try:
+            coll.objects.link(obj)
+        except RuntimeError:
+            pass
+    # Keep objects out of legacy AS1/Sigma helper collections to avoid duplicate control rigs.
+    for c in list(obj.users_collection):
+        if c != coll and (c.name.startswith("AS1 VID Export") or c.name.startswith("SigmaVID")):
+            try:
+                c.objects.unlink(obj)
+            except RuntimeError:
+                pass
+
+def _look_at_local_point(obj, point):
+    from mathutils import Vector
+    direction = Vector(point) - obj.location
+    obj.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+
+def camera_config_from_settings(settings=None) -> dict:
+    """Return the one Locoland camera configuration, with optional user offsets."""
+    distance = max(0.01, float(getattr(settings, "camera_distance", 64.9448))) if settings is not None else 64.9448
+    height = float(getattr(settings, "camera_height", 76.0406)) if settings is not None else 76.0406
+    target_z = float(getattr(settings, "camera_target_z", 0.0)) if settings is not None else 0.0
+    ortho = max(0.01, float(getattr(settings, "camera_ortho_scale", LOCOLAND_CAMERA_ORTHO_SCALE))) if settings is not None else LOCOLAND_CAMERA_ORTHO_SCALE
+    yaw_deg = float(getattr(settings, "camera_yaw_offset_deg", 0.0)) if settings is not None else 0.0
+    shift_x = float(getattr(settings, "camera_shift_x", 0.0)) if settings is not None else 0.0
+    shift_y = float(getattr(settings, "camera_shift_y", 0.0)) if settings is not None else 0.0
+    return {
+        "profile": "CUSTOM",
+        "label": "Locoland Camera",
+        "camera_location": (0.0, -distance, height),
+        "target_location": (0.0, 0.0, target_z),
+        "ortho_scale": ortho,
+        "camera_shift": (shift_x, shift_y),
+        "pivot_rotation": (0.0, 0.0, math.radians(yaw_deg)),
+    }
+
+def get_camera_pivot(*, create_missing: bool = False, collection=None):
+    """Return the camera-rotation Empty, migrating the legacy name if needed.
+
+    A legacy object named ``DummyCameraLight`` is reused only when it is a
+    Blender Empty. Objects of type LIGHT are deliberately ignored and never
+    reconfigured by the exporter.
+    """
+    import bpy
+
+    pivot = bpy.data.objects.get(CAMERA_PIVOT_NAME)
+    if pivot is not None and getattr(pivot, "type", None) != "EMPTY":
+        # Avoid creating a new duplicate on every call when a user object
+        # happens to occupy the preferred name.
+        pivot = next(
+            (obj for obj in bpy.data.objects
+             if obj.name.startswith(CAMERA_PIVOT_NAME + ".")
+             and getattr(obj, "type", None) == "EMPTY"),
+            None,
+        )
+
+    if pivot is None:
+        legacy = bpy.data.objects.get(LEGACY_CAMERA_PIVOT_NAME)
+        if legacy is not None and getattr(legacy, "type", None) == "EMPTY":
+            legacy.name = CAMERA_PIVOT_NAME
+            pivot = legacy
+
+    if pivot is None and create_missing:
+        pivot = bpy.data.objects.new(CAMERA_PIVOT_NAME, None)
+        pivot.empty_display_type = "ARROWS"
+        pivot.empty_display_size = 1.0
+
+    if pivot is not None and collection is not None:
+        _link_to_collection(pivot, collection)
+    return pivot
+
+
+def apply_as1_camera_rig(context, *, create_missing: bool = True) -> dict:
+    """Apply the selected Max2011 camera calibration to the helper rig.
+
+    This is render-camera calibration only. It never rotates/scales imported
+    models and never changes the VID writer, ZBuffer or material streams.
+    Direction export rotates a dedicated camera-pivot Empty from the
+    calibrated base, matching the original 8/16/32 direction macros.
+    """
+    import bpy
+    scene = context.scene
+    settings = getattr(scene, "as1_vid_export", None)
+    cfg = camera_config_from_settings(settings)
+    rig_col = _ensure_collection(context, RIG_COLLECTION_NAME)
+
+    pivot = get_camera_pivot(create_missing=create_missing, collection=rig_col)
+    if pivot is None:
+        raise RuntimeError("Locoland camera pivot not found")
+    pivot.parent = None
+    try:
+        pivot.rotation_mode = "XYZ"
+    except Exception:
+        pass
+    pivot.location = MAX_TEMPLATE_PIVOT_LOCATION
+    pivot.rotation_euler = cfg["pivot_rotation"]
+    pivot.scale = (1.0, 1.0, 1.0)
+
+    target = bpy.data.objects.get("Camera (Game) render.Target")
+    if target is None and create_missing:
+        target = bpy.data.objects.new("Camera (Game) render.Target", None)
+        target.empty_display_type = "PLAIN_AXES"
+        target.empty_display_size = 0.45
+        rig_col.objects.link(target)
+    if target is None:
+        raise RuntimeError("Camera (Game) render.Target not found")
+    _link_to_collection(target, rig_col)
+    target.parent = pivot
+    target.location = cfg["target_location"]
+    target.rotation_euler = (0.0, 0.0, 0.0)
+    target.scale = (1.0, 1.0, 1.0)
+
+    cam = bpy.data.objects.get("Camera (Game) render")
+    if cam is None and create_missing:
+        cam_data = bpy.data.cameras.new("Camera (Game) render")
+        cam = bpy.data.objects.new("Camera (Game) render", cam_data)
+        rig_col.objects.link(cam)
+    if cam is None:
+        raise RuntimeError("Camera (Game) render not found")
+    _link_to_collection(cam, rig_col)
+    cam.parent = pivot
+    cam.location = cfg["camera_location"]
+    _look_at_local_point(cam, cfg["target_location"])
+    cam.scale = (1.0, 1.0, 1.0)
+    cam.data.type = "ORTHO"
+    cam.data.ortho_scale = max(0.01, float(cfg["ortho_scale"]))
+    shift = cfg.get("camera_shift", (0.0, 0.0))
+    cam.data.shift_x = float(shift[0])
+    cam.data.shift_y = float(shift[1])
+    cam.data.clip_start = MAX_TEMPLATE_CLIP_START
+    cam.data.clip_end = MAX_TEMPLATE_CLIP_END
+    scene.camera = cam
+    context.view_layer.update()
+    return {
+        "profile": "CUSTOM",
+        "label": cfg.get("label", "Max2011 Camera"),
+        "camera_location": tuple(float(v) for v in cfg["camera_location"]),
+        "target_location": tuple(float(v) for v in cfg["target_location"]),
+        "ortho_scale": float(cfg["ortho_scale"]),
+        "shift": tuple(float(v) for v in cfg.get("camera_shift", (0.0, 0.0))),
+        "yaw_deg": math.degrees(float(cfg.get("pivot_rotation", (0.0, 0.0, 0.0))[2])),
+    }
+
+
+def _camera_background_is_managed(background, camera_data=None) -> bool:
+    """Return whether a CameraBackgroundImage belongs to this add-on."""
+    try:
+        if bool(background.get("locoland_exporter_reference", False)):
+            return True
+    except Exception:
+        pass
+    # Fallback for Blender builds where CameraBackgroundImage custom ID
+    # properties are unavailable: the owning Camera datablock stores the image
+    # name used by the exporter.
+    try:
+        stored_name = str(camera_data.get("locoland_background_image_name", ""))
+        return bool(stored_name and background.image and background.image.name == stored_name)
+    except Exception:
+        return False
+
+
+def _remove_legacy_camera_background_plane() -> None:
+    """Remove the experimental renderable plane created by pre-release builds."""
+    import bpy
+    obj = bpy.data.objects.get(LEGACY_CAMERA_BACKGROUND_OBJECT_NAME)
+    if obj is None or getattr(obj, "type", None) != "MESH":
+        return
+    mesh = getattr(obj, "data", None)
+    materials = list(getattr(mesh, "materials", []) or []) if mesh else []
+    bpy.data.objects.remove(obj, do_unlink=True)
+    if mesh is not None and getattr(mesh, "users", 0) == 0:
+        try:
+            bpy.data.meshes.remove(mesh)
+        except Exception:
+            pass
+    for material in materials:
+        if material is not None and getattr(material, "users", 0) == 0:
+            try:
+                bpy.data.materials.remove(material)
+            except Exception:
+                pass
+
+
+def _background_scale_driver(camera_data, scene, image, background_index: int) -> None:
+    """Drive native camera-reference scale with image_y / resolution_y."""
+    path = f"background_images[{int(background_index)}].scale"
+    try:
+        camera_data.driver_remove(path)
+    except Exception:
+        pass
+    fcurve = camera_data.driver_add(path)
+    driver = fcurve.driver
+    driver.type = "SCRIPTED"
+
+    image_var = driver.variables.new()
+    image_var.name = "image_y"
+    image_var.type = "SINGLE_PROP"
+    image_target = image_var.targets[0]
+    try:
+        image_target.id_type = "IMAGE"
+    except Exception:
+        pass
+    image_target.id = image
+    image_target.data_path = "size[1]"
+
+    render_var = driver.variables.new()
+    render_var.name = "resolution_y"
+    render_var.type = "SINGLE_PROP"
+    render_target = render_var.targets[0]
+    try:
+        render_target.id_type = "SCENE"
+    except Exception:
+        pass
+    render_target.id = scene
+    render_target.data_path = "render.resolution_y"
+
+    driver.expression = "image_y / resolution_y"
+
+
+def remove_camera_background(context) -> None:
+    """Remove only the add-on-owned native camera reference image."""
+    camera = getattr(getattr(context, "scene", None), "camera", None)
+    camera_data = getattr(camera, "data", None)
+    if camera_data is not None and hasattr(camera_data, "background_images"):
+        backgrounds = camera_data.background_images
+        old_show = None
+        try:
+            old_show = bool(camera_data.get("locoland_previous_show_background_images", False))
+        except Exception:
+            pass
+        for index in reversed(range(len(backgrounds))):
+            background = backgrounds[index]
+            if not _camera_background_is_managed(background, camera_data):
+                continue
+            try:
+                camera_data.driver_remove(f"background_images[{index}].scale")
+            except Exception:
+                pass
+            try:
+                backgrounds.remove(background)
+            except Exception:
+                pass
+        try:
+            if "locoland_background_image_y" in camera_data:
+                del camera_data["locoland_background_image_y"]
+            if "locoland_background_image_name" in camera_data:
+                del camera_data["locoland_background_image_name"]
+            if "locoland_previous_show_background_images" in camera_data:
+                del camera_data["locoland_previous_show_background_images"]
+        except Exception:
+            pass
+        if len(backgrounds) == 0 and old_show is not None:
+            try:
+                camera_data.show_background_images = old_show
+            except Exception:
+                pass
+    _remove_legacy_camera_background_plane()
+
+
+def apply_camera_background(context, image=None):
+    """Assign a viewport-only Camera Background Image reference to the active camera.
+
+    This is Blender's native ``CameraBackgroundImage`` feature: the image is
+    shown behind the scene in Camera View and is not included in final renders.
+    Its opacity is fixed to 1.0 and its scale is driven by image_y / resolution_y.
+
+    Blender 5.3's CameraBackgroundImage API has no interpolation/filter property;
+    nearest-neighbour sampling therefore cannot be selected for this native
+    reference-image type through the supported Python API.
+    """
+    scene = context.scene
+    camera = getattr(scene, "camera", None)
+    if image is None:
+        settings = getattr(scene, "as1_vid_export", None)
+        image = getattr(settings, "camera_background_image", None) if settings else None
+    if camera is None or getattr(camera, "type", None) != "CAMERA":
+        if image is None:
+            return None
+        raise RuntimeError("Apply a camera before assigning a background image")
+
+    camera_data = camera.data
+    if not hasattr(camera_data, "background_images"):
+        raise RuntimeError("This Blender camera does not support background reference images")
+
+    _remove_legacy_camera_background_plane()
+    backgrounds = camera_data.background_images
+
+    if image is None:
+        remove_camera_background(context)
+        return None
+
+    image_width = int(image.size[0])
+    image_height = int(image.size[1])
+    if image_width <= 0 or image_height <= 0:
+        raise RuntimeError("Background image has invalid dimensions")
+
+    managed = next(
+        (item for item in backgrounds if _camera_background_is_managed(item, camera_data)),
+        None,
+    )
+    if managed is None:
+        try:
+            camera_data["locoland_previous_show_background_images"] = bool(camera_data.show_background_images)
+        except Exception:
+            pass
+        managed = backgrounds.new()
+        try:
+            managed["locoland_exporter_reference"] = True
+        except Exception:
+            # Keep the object recognizable for this session even if a future
+            # Blender build removes ID-property support from this RNA wrapper.
+            pass
+
+    managed.image = image
+    managed.alpha = 1.0
+    managed.display_depth = "BACK"
+    managed.show_background_image = True
+    managed.show_on_foreground = False
+    try:
+        managed.frame_method = "FIT"
+    except Exception:
+        pass
+    managed.show_expanded = False
+    camera_data.show_background_images = True
+
+    # Retain the source dimensions as camera custom data for inspection and
+    # update the scale driver against the source Image datablock directly.
+    camera_data["locoland_background_image_y"] = float(image_height)
+    camera_data["locoland_background_image_name"] = str(image.name)
+    index = next(i for i, item in enumerate(backgrounds) if item == managed)
+    _background_scale_driver(camera_data, scene, image, index)
+    try:
+        context.view_layer.update()
+    except Exception:
+        pass
+    return managed
+
+
+def _remove_legacy_lighting_objects() -> None:
+    """Remove only the add-on's old multi-light helper objects.
+
+    User-created lights with unrelated names are left untouched. The camera
+    pivot and camera objects are not included in this cleanup list.
+    """
+    import bpy
+
+    for name in LEGACY_LIGHT_OBJECT_NAMES:
+        obj = bpy.data.objects.get(name)
+        if obj is None:
+            continue
+        data = getattr(obj, "data", None)
+        try:
+            bpy.data.objects.remove(obj, do_unlink=True)
+        except Exception:
+            continue
+        if data is not None and getattr(data, "users", 1) == 0:
+            try:
+                bpy.data.lights.remove(data)
+            except Exception:
+                pass
+
+
+def _ensure_sun_object(context, collection):
+    """Create or repair the single Locoland Sun object in the export rig."""
+    import bpy
+
+    sun = bpy.data.objects.get(SUN_LIGHT_NAME)
+    if sun is not None and (
+        getattr(sun, "type", None) != "LIGHT"
+        or getattr(getattr(sun, "data", None), "type", None) != "SUN"
+    ):
+        old_data = getattr(sun, "data", None)
+        bpy.data.objects.remove(sun, do_unlink=True)
+        if old_data is not None and getattr(old_data, "users", 1) == 0:
+            try:
+                bpy.data.lights.remove(old_data)
+            except Exception:
+                pass
+        sun = None
+
+    if sun is None:
+        light_data = bpy.data.lights.new(SUN_LIGHT_NAME, "SUN")
+        sun = bpy.data.objects.new(SUN_LIGHT_NAME, light_data)
+        collection.objects.link(sun)
+    else:
+        _link_to_collection(sun, collection)
+    return sun
+
+
+def sync_locoland_sun_shadows(settings, context=None) -> None:
+    """Mirror the single UI shadow checkbox to the existing Sun datablock."""
+    if context is None:
+        return
+    try:
+        import bpy
+        sun = bpy.data.objects.get(SUN_LIGHT_NAME)
+        light_data = getattr(sun, "data", None) if sun is not None else None
+        if light_data is not None and getattr(light_data, "type", None) == "SUN":
+            light_data.use_shadow = bool(getattr(settings, "lighting_direct_shadow", True))
+    except Exception:
+        # The checkbox remains stored in the scene settings and is applied by
+        # Update Light the next time the rig is created or refreshed.
+        pass
+
+
+def _migrate_legacy_sun_angle(settings) -> None:
+    """Move untouched v1.1.3's 0.018-radian default to the new 2.5-degree default."""
+    if settings is None:
+        return
+    try:
+        if bool(settings.get("_locoland_sun_angle_v114_migrated", False)):
+            return
+        old_default = 0.018
+        current = float(getattr(settings, "lighting_direct_angle", math.radians(2.5)))
+        if abs(current - old_default) <= 1.0e-6:
+            settings.lighting_direct_angle = math.radians(2.5)
+        settings["_locoland_sun_angle_v114_migrated"] = True
+    except Exception:
+        # Non-Blender test doubles and read-only settings may not support ID properties.
+        pass
+
+
+def apply_as1_lighting(context):
+    """Apply the one configurable Sun light used by all Locoland render modes.
+
+    Position and aim are local to the camera pivot. No fill lights, world
+    overrides, lighting profiles, AO presets, or secondary shadow controls are
+    created or changed. The single Shadows property maps directly to
+    ``Sun.data.use_shadow``.
+    """
+    import bpy
+
+    scene = context.scene
+    settings = getattr(scene, "as1_vid_export", None)
+    _migrate_legacy_sun_angle(settings)
+    collection = _ensure_collection(context, RIG_COLLECTION_NAME)
+    pivot = get_camera_pivot(create_missing=True, collection=collection)
+    if pivot is None:
+        raise RuntimeError("Locoland camera pivot could not be created")
+
+    # Remove legacy lights produced by earlier multi-light versions. Existing
+    # user lights with other names are preserved.
+    _remove_legacy_lighting_objects()
+
+    sun = _ensure_sun_object(context, collection)
+    sun.parent = pivot
+    sun.location = tuple(float(v) for v in getattr(
+        settings, "lighting_direct_location", (-1.35, -4.95, 8.10)
+    ))
+    _look_at_local_point(sun, tuple(float(v) for v in getattr(
+        settings, "lighting_direct_target", (0.0, -0.18, 0.66)
+    )))
+    sun.scale = (1.0, 1.0, 1.0)
+    sun.hide_render = False
+    try:
+        sun.hide_set(False)
+    except Exception:
+        pass
+
+    light_data = sun.data
+    light_data.energy = max(0.0, float(getattr(settings, "lighting_direct_energy", 3.10)))
+    light_data.angle = max(0.0, min(math.pi, float(getattr(
+        settings, "lighting_direct_angle", math.radians(2.5)
+    ))))
+    light_data.color = (1.0, 1.0, 1.0)
+    light_data.use_shadow = bool(getattr(settings, "lighting_direct_shadow", True))
+
+    context.view_layer.update()
+    return {SUN_LIGHT_NAME: sun}
+
+
+def _object_and_descendants(obj):
+    out = [obj]
+    try:
+        out.extend(list(obj.children_recursive))
+    except Exception:
+        pass
+    return out
+
+def exportable_objects(context, selected_only: bool = True):
+    allowed = {"MESH", "CURVE", "SURFACE", "META", "FONT"}
+    source = []
+    if selected_only and context.selected_objects:
+        seen = set()
+        for obj in context.selected_objects:
+            for item in _object_and_descendants(obj):
+                if item.name not in seen:
+                    seen.add(item.name)
+                    source.append(item)
+    else:
+        root = None
+        try:
+            import bpy
+            root = bpy.data.objects.get(OBJECT_ROOT_NAME)
+        except Exception:
+            root = None
+        if root is not None:
+            source = _object_and_descendants(root)
+        else:
+            source = list(context.scene.objects)
+    out = []
+    for obj in source:
+        if obj.name in HELPER_OBJECT_NAMES or obj.name == OBJECT_ROOT_NAME:
+            continue
+        if obj.type in {"CAMERA", "LIGHT", "EMPTY"}:
+            continue
+        if obj.type not in allowed:
+            continue
+        if getattr(obj, "hide_render", False) or obj.hide_get():
+            continue
+        out.append(obj)
+    # Prefer the import collection when selection did not provide objects.
+    if not out and not selected_only:
+        try:
+            import bpy
+            col = bpy.data.collections.get(MODEL_COLLECTION_NAME)
+            if col:
+                for obj in col.all_objects:
+                    if obj.type in allowed and obj.name not in HELPER_OBJECT_NAMES and not obj.hide_render and not obj.hide_get():
+                        out.append(obj)
+        except Exception:
+            pass
+    return out
+
+def _is_export_model_object(obj) -> bool:
+    if obj is None:
+        return False
+    if obj.name in HELPER_OBJECT_NAMES or obj.name == OBJECT_ROOT_NAME:
+        return False
+    if getattr(obj, "type", None) in {"CAMERA", "LIGHT", "EMPTY"}:
+        return False
+    if getattr(obj, "type", None) not in RENDERABLE_MODEL_TYPES:
+        return False
+    try:
+        if getattr(obj, "hide_render", False) or obj.hide_get():
+            return False
+    except Exception:
+        if getattr(obj, "hide_render", False):
+            return False
+    return True
+
+def object_core_objects(context) -> list:
+    """Return the locked object list for Object Core / ZBuffer work.
+
+    Object Core must not depend on the current Blender selection; a selected
+    helper/proxy plane can otherwise become the exported object.  Preference:
+      1) objects inside Locoland VID Export Model collection;
+      2) descendants of AS1VID_ObjectRoot;
+      3) all non-helper renderable scene objects as a last-resort fallback.
+    """
+    import bpy
+    seen = set()
+    out = []
+
+    def add(obj):
+        if obj and obj.name not in seen and _is_export_model_object(obj):
+            seen.add(obj.name)
+            out.append(obj)
+
+    col = bpy.data.collections.get(MODEL_COLLECTION_NAME)
+    if col is not None:
+        try:
+            for obj in col.all_objects:
+                add(obj)
+        except Exception:
+            for obj in col.objects:
+                add(obj)
+    if out:
+        return out
+
+    root = bpy.data.objects.get(OBJECT_ROOT_NAME)
+    if root is not None:
+        for obj in _object_and_descendants(root):
+            add(obj)
+    if out:
+        return out
+
+    for obj in context.scene.objects:
+        add(obj)
+    return out
+
+def begin_object_render_isolation(context, objects):
+    """Hide non-target renderable geometry while Object Core renders.
+
+    The scene may contain old test planes/proxies.  This isolation keeps cameras,
+    lights and helpers active, but ensures only the locked object list contributes
+    pixels/depth to source/Z renders.  Returns state for restore.
+    """
+    target_names = {obj.name for obj in objects}
+    states = []
+    for obj in context.scene.objects:
+        if getattr(obj, "type", None) not in RENDERABLE_MODEL_TYPES:
+            continue
+        old = bool(getattr(obj, "hide_render", False))
+        should_hide = obj.name not in target_names
+        if old != should_hide:
+            states.append((obj, old))
+            obj.hide_render = should_hide
+    context.view_layer.update()
+    return states
+
+def restore_object_render_isolation(context, states) -> None:
+    for obj, old_hide_render in states:
+        try:
+            obj.hide_render = old_hide_render
+        except ReferenceError:
+            pass
+    context.view_layer.update()
+
+def world_bbox_points(objects, context=None, evaluated: bool = True):
+    """Return world-space bbox corners for render fitting.
+
+    use evaluated depsgraph bounds when available.  Large imported
+    objects with modifiers/armatures can render outside the stale object
+    bound_box, which caused the color/alpha capture to clip while the projected
+    REAL mesh still covered the full evaluated geometry.
+    """
+    from mathutils import Vector
+    pts = []
+    depsgraph = None
+    if evaluated and context is not None:
+        try:
+            depsgraph = context.evaluated_depsgraph_get()
+        except Exception:
+            depsgraph = None
+    for obj in objects:
+        if not hasattr(obj, "bound_box"):
+            continue
+        src = obj
+        mw = getattr(obj, "matrix_world", None)
+        if depsgraph is not None:
+            try:
+                src = obj.evaluated_get(depsgraph)
+                mw = src.matrix_world
+            except Exception:
+                src = obj
+                mw = getattr(obj, "matrix_world", None)
+        if mw is None:
+            continue
+        try:
+            corners = list(src.bound_box)
+        except Exception:
+            corners = list(getattr(obj, "bound_box", []))
+            mw = getattr(obj, "matrix_world", mw)
+        for corner in corners:
+            pts.append(mw @ Vector(corner))
+    return pts
+
+def bbox_from_points(pts):
+    from mathutils import Vector
+    if not pts:
+        raise RuntimeError("No bounding box points available for camera fitting")
+    mn = Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)))
+    mx = Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
+    return mn, mx, (mn + mx) * 0.5, (mx - mn)
+
+def center_objects_to_origin(objects):
+    """Center the single-scene model on the original exporter scene origin.
+
+    this is the only automatic placement action used by the
+    strict-original workflow, and it is invoked only by the explicit
+    Center Object To Scene button.  It does not touch the camera.
+
+    If imported parts are parented under AS1VID_ObjectRoot, move the root once.
+    Otherwise move top-level transform roots once, so multi-part objects keep
+    their relative offsets.
+    """
+    from mathutils import Vector
+    pts = world_bbox_points(objects, context=None, evaluated=False)
+    mn, mx, center, size = bbox_from_points(pts)
+    delta = Vector((-center.x, -center.y, -mn.z))
+
+    object_set = {obj.name for obj in objects}
+    move_targets = []
+    seen = set()
+
+    try:
+        import bpy
+        root = bpy.data.objects.get(OBJECT_ROOT_NAME)
+    except Exception:
+        root = None
+
+    def is_descendant_of(obj, parent):
+        cur = getattr(obj, "parent", None)
+        while cur is not None:
+            if cur == parent:
+                return True
+            cur = getattr(cur, "parent", None)
+        return False
+
+    if root is not None and any(is_descendant_of(obj, root) for obj in objects):
+        move_targets.append(root)
+        seen.add(root.name)
+
+    for obj in objects:
+        if root is not None and is_descendant_of(obj, root):
+            continue
+        cur = obj
+        while getattr(cur, "parent", None) is not None and getattr(cur.parent, "name", "") in object_set:
+            cur = cur.parent
+        if cur.name not in seen:
+            move_targets.append(cur)
+            seen.add(cur.name)
+
+    for obj in move_targets:
+        obj.location += delta
+    return center, size
+
+def rotate_camera_pivot_for_direction(context, direction_index: int, direction_count: int, base_rotation=None) -> None:
+    """Set the camera pivot direction using the original Max macro order.
+
+    The 3ds Max macros render the first frame at the current pivot rotation,
+    then apply incremental Z rotations of 360/NoDir. Blender must
+    therefore preserve the user/template base rotation and add the direction
+    step on top instead of resetting Z to an absolute angle.
+    """
+    pivot = get_camera_pivot()
+    if pivot is None:
+        raise RuntimeError("Locoland camera pivot not found. Apply the camera rig before rendering directions.")
+    try:
+        pivot.rotation_mode = "XYZ"
+    except Exception:
+        pass
+    if base_rotation is None:
+        base = pivot.rotation_euler.copy()
+    else:
+        base = base_rotation.copy()
+    angle = (2.0 * math.pi * float(direction_index)) / max(1, int(direction_count))
+    pivot.rotation_euler = base
+    pivot.rotation_euler[2] = float(base.z) + angle
+    context.view_layer.update()
+

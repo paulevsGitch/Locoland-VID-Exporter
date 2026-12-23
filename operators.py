@@ -1,0 +1,1187 @@
+# SPDX-License-Identifier: MIT
+import os
+import time
+
+
+def _abspath(context, path: str) -> str:
+    import bpy
+    raw = str(path or "").strip()
+    if not raw:
+        return ""
+    return bpy.path.abspath(raw)
+
+
+def _is_unselected_output_path(raw_path: str) -> bool:
+    raw = str(raw_path or "").strip().replace("\\", "/")
+    return raw in {"", "render_temp.vid", "//render_temp.vid"}
+
+
+def _output_path_warning_message(label: str = "Output VID") -> str:
+    return f"{label} is not selected. Choose a .vid file before export."
+
+
+def _warn_output_path_not_selected(settings, operator, label: str = "Output VID") -> None:
+    msg = _output_path_warning_message(label)
+    try:
+        settings.last_status = msg
+    except Exception:
+        pass
+    try:
+        operator.report({"WARNING"}, msg)
+    except Exception:
+        pass
+
+
+def _require_output_path_selected(context, settings, operator, *, prop_name: str = "output_path", label: str = "Output VID") -> str:
+    """Return an absolute output path and persist .vid when no extension was typed."""
+    raw = str(getattr(settings, prop_name, "") or "").strip()
+    if _is_unselected_output_path(raw):
+        _warn_output_path_not_selected(settings, operator, label)
+        return ""
+
+    # Keep Blender-relative paths (//...) relative in the UI, but make the
+    # extension explicit before preflight, logging and writer invocation.
+    normalized = raw.replace("\\", "/")
+    basename = normalized.rsplit("/", 1)[-1]
+    _root, extension = os.path.splitext(basename)
+    if not extension or extension == ".":
+        if normalized.endswith("."):
+            normalized = normalized[:-1]
+        normalized += ".vid"
+        try:
+            setattr(settings, prop_name, normalized)
+        except Exception:
+            pass
+    return _abspath(context, normalized)
+
+
+def _preflight_or_report(context, settings, operator, path: str, *, operation: str, needs_camera: bool = True) -> bool:
+    try:
+        _production_preflight(context, settings, path, operation=operation, needs_camera=needs_camera)
+        return True
+    except Exception as exc:
+        msg = str(exc)
+        try:
+            settings.last_status = msg
+        except Exception:
+            pass
+        try:
+            operator.report({"WARNING"}, msg)
+        except Exception:
+            pass
+        return False
+
+
+def _compact_status_message(message: str, limit: int = 68) -> str:
+    text = " ".join(str(message or "").replace("\t", " ").split())
+    if ";" in text:
+        text = text.split(";", 1)[0].strip()
+    replacements = (
+        ("Export role applied:", "Preset applied:"),
+    )
+    for a, b in replacements:
+        text = text.replace(a, b).strip()
+    return text if len(text) <= limit else text[:max(0, limit - 1)] + "…"
+
+
+def _append_log(settings, message: str) -> None:
+    stamp = time.strftime("%H:%M:%S")
+    line = f"[{stamp}] {message}"
+    try:
+        settings.last_status = _compact_status_message(message)
+        old = getattr(settings, "render_log", "") or ""
+        new = (old + "\n" + line).strip()
+        if len(new) > 7900:
+            new = new[-7900:]
+        settings.render_log = new
+    except Exception:
+        pass
+
+
+def _begin_export_progress(context, settings, label: str, total: int = 1, note: str = "") -> None:
+    from .progress import begin_task
+    begin_task(context, settings, label, total=total, note=note)
+
+
+def _update_export_progress(context, settings, current: int, total: int | None = None, note: str = "") -> None:
+    from .progress import update_task
+    update_task(context, settings, current, total=total, note=note)
+
+
+def _end_export_progress(context, settings, *, success: bool = True, note: str = "") -> None:
+    from .progress import end_task
+    end_task(context, settings, success=success, note=note)
+
+
+
+def _verify_vid_output_written(settings, result) -> None:
+    """Fail loudly if the writer returned successfully but the final VID is absent."""
+    path = getattr(result, "path", "") or ""
+    if not path:
+        raise RuntimeError("VID writer returned an empty output path")
+    if not os.path.exists(path):
+        raise RuntimeError(f"VID writer finished but output file is missing: {path}")
+    size = os.path.getsize(path)
+    if size <= 0:
+        raise RuntimeError(f"VID writer produced an empty output file: {path}")
+    _append_log(settings, f"Output VID verified: path={path}; bytes={size}")
+
+
+
+def _production_preflight(context, settings, path: str, *, operation: str, needs_camera: bool = True) -> None:
+    from .production_report import ensure_single_export_preflight
+    result = ensure_single_export_preflight(context, settings, path, operation=operation, needs_camera=needs_camera)
+    for warning in result.warnings:
+        _append_log(settings, "Preflight warning: " + warning)
+
+
+
+
+
+
+
+
+
+class AS1VID_OT_update_light:
+    bl_idname = "as1vid.update_light"
+    bl_label = "Update Light"
+    bl_description = "Create or update the single Locoland Sun from the current settings"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        settings = context.scene.as1_vid_export
+        try:
+            from .scene_setup import apply_as1_lighting
+            apply_as1_lighting(context)
+            _append_log(
+                settings,
+                "Locoland Sun updated: "
+                f"intensity={settings.lighting_direct_energy:.3f}; "
+                f"angle={settings.lighting_direct_angle:.4f}; "
+                f"shadows={bool(settings.lighting_direct_shadow)}",
+            )
+            self.report({"INFO"}, "Locoland Sun updated")
+        except Exception as exc:
+            _append_log(settings, f"Update Light failed: {exc}")
+            self.report({"ERROR"}, f"Update Light failed: {exc}")
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class AS1VID_OT_apply_export_preset:
+    bl_idname = "as1vid.apply_export_preset"
+    bl_label = "Apply Export Preset"
+    bl_description = "Apply the selected Locoland VID export preset"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        s = context.scene.as1_vid_export
+        try:
+            from .export_modes import apply_export_mode
+            preset = apply_export_mode(s, getattr(s, "export_mode", "UNIT_MONSTER_VIDZ"))
+            _append_log(s, f"Export preset applied: {preset.label}")
+            self.report({"INFO"}, f"Export preset applied: {preset.label}")
+        except Exception as exc:
+            _append_log(s, f"Apply export role failed: {exc}")
+            self.report({"ERROR"}, f"Apply export role failed: {exc}")
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+
+class AS1VID_OT_apply_camera:
+    bl_idname = "as1vid.apply_camera"
+    bl_label = "Apply Camera"
+    bl_description = "Create or update the Locoland camera rig from the current camera settings"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        settings = context.scene.as1_vid_export
+        try:
+            from .scene_setup import apply_as1_camera_rig, apply_camera_background
+            info = apply_as1_camera_rig(context)
+            try:
+                apply_camera_background(context, getattr(settings, "camera_background_image", None))
+            except Exception as bg_exc:
+                _append_log(settings, f"Camera background update warning: {bg_exc}")
+            message = (
+                "Locoland camera applied: "
+                f"height={settings.camera_height:.4f}; "
+                f"distance={settings.camera_distance:.4f}; "
+                f"target_z={settings.camera_target_z:.4f}; "
+                f"zoom={info['ortho_scale']:.4f}"
+            )
+            _append_log(settings, message)
+            self.report({"INFO"}, "Camera applied")
+        except Exception as exc:
+            _append_log(settings, f"Apply Camera failed: {exc}")
+            self.report({"ERROR"}, f"Apply Camera failed: {exc}")
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class AS1VID_OT_load_camera_background:
+    bl_idname = "as1vid.load_camera_background"
+    bl_label = "Load Background Image"
+    bl_description = "Load an image file and assign it as the viewport-only camera background reference"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def invoke(self, context, event):
+        import bpy
+        self.filepath = ""
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def execute(self, context):
+        import bpy
+        settings = context.scene.as1_vid_export
+        path = bpy.path.abspath(str(getattr(self, "filepath", "") or "").strip())
+        if not path or not os.path.isfile(path):
+            self.report({"WARNING"}, "Choose a valid image file")
+            return {"CANCELLED"}
+        try:
+            image = bpy.data.images.load(path, check_existing=True)
+            # Assigning the PointerProperty triggers the existing update callback,
+            # which applies the native Camera Background Image when a camera exists.
+            settings.camera_background_image = image
+            if getattr(context.scene, "camera", None) is None:
+                _append_log(
+                    settings,
+                    f"Background image loaded: {os.path.basename(path)}; apply a camera to display it",
+                )
+                self.report({"INFO"}, "Background image loaded; apply a camera to display it")
+            else:
+                # Re-apply explicitly as an idempotent safeguard: assigning the
+                # same already-selected Image datablock does not necessarily fire
+                # a PointerProperty update callback in Blender.
+                from .scene_setup import apply_camera_background
+                apply_camera_background(context, image)
+                _append_log(settings, f"Camera background image loaded: {os.path.basename(path)}")
+                self.report({"INFO"}, "Camera background image loaded")
+        except Exception as exc:
+            _append_log(settings, f"Load background image failed: {exc}")
+            self.report({"ERROR"}, f"Load background image failed: {exc}")
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class AS1VID_OT_center_object_to_scene:
+    bl_idname = "as1vid.center_object_to_scene"
+    bl_label = "Center Object To Scene"
+    bl_description = "Move the current single-scene model so its bounding box center is on scene origin and its bottom rests on Z=0. Does not move or fit the camera."
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        try:
+            from .scene_setup import center_objects_to_origin, exportable_objects
+            s = context.scene.as1_vid_export
+            # Prefer the Locoland export-model collection / model root.
+            # If no imported model collection exists, fall back to selected renderable objects.
+            objs = exportable_objects(context, selected_only=False)
+            if not objs:
+                objs = exportable_objects(context, selected_only=True)
+            if not objs:
+                self.report({"WARNING"}, "No model objects found to center")
+                _append_log(s, "Center Object To Scene failed: no model objects found")
+                return {"CANCELLED"}
+            old_center, size = center_objects_to_origin(objs)
+            context.view_layer.update()
+            report = ""
+            msg = (
+                f"Centered model to scene: objects={len(objs)}, old_center="
+                f"({old_center.x:.3f}, {old_center.y:.3f}, {old_center.z:.3f}), "
+                f"size={size.x:.3f}/{size.y:.3f}/{size.z:.3f}; rotation/scale/parents/camera unchanged"
+            )
+            _append_log(s, msg)
+            self.report({"INFO"}, _compact_status_message(msg))
+        except Exception as exc:
+            try:
+                _append_log(context.scene.as1_vid_export, f"Center Object To Scene failed: {exc}")
+            except Exception:
+                pass
+            self.report({"ERROR"}, f"Center Object To Scene failed: {exc}")
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+def _ensure_supported_baseline_format(settings):
+    """Apply the selected Locoland profile before starting the render."""
+    from .export_modes import apply_export_mode, canonical_export_mode_key
+    apply_export_mode(settings, canonical_export_mode_key(getattr(settings, "export_mode", "")))
+
+
+def _as1_should_capture_z_words(settings) -> bool:
+    """Return whether the selected Locoland profile writes inline VID-Z words."""
+    return (
+        str(getattr(settings, "writer_mode", "")) == "OBJECT_PSEUDO3D"
+        and bool(getattr(settings, "zbuffer", False))
+    )
+
+
+
+
+def _apply_locoland_camera_calibration(context, settings, direction_count: int):
+    """Apply the configured Locoland camera and lighting rigs."""
+    from .scene_setup import apply_as1_camera_rig, apply_as1_lighting
+    info = apply_as1_camera_rig(context)
+    apply_as1_lighting(context)
+    _append_log(
+        settings,
+        f"Camera: Locoland calibration; height={settings.camera_height:.4f}; "
+        f"distance={settings.camera_distance:.4f}; target_z={settings.camera_target_z:.4f}; "
+        f"directions={max(1, int(direction_count or 1))}",
+    )
+    return info
+
+
+def _alpha_edge_report(width: int, height: int, rgba, frame_index: int = 0) -> dict:
+    data = bytes(rgba)
+    visible = 0
+    min_x = width
+    min_y = height
+    max_x = -1
+    max_y = -1
+    left = right = top = bottom = 0
+    if width <= 0 or height <= 0 or len(data) < width * height * 4:
+        return {"frame": frame_index, "touches_edge": False, "visible_pixels": 0, "bbox": None, "error": "invalid_rgba"}
+    for y in range(height):
+        row = y * width * 4
+        for x in range(width):
+            a = data[row + x * 4 + 3]
+            if a:
+                visible += 1
+                if x < min_x: min_x = x
+                if x > max_x: max_x = x
+                if y < min_y: min_y = y
+                if y > max_y: max_y = y
+                if x == 0: left += 1
+                if x == width - 1: right += 1
+                if y == 0: top += 1
+                if y == height - 1: bottom += 1
+    touches = bool(visible and (left or right or top or bottom))
+    bbox = None if not visible else (min_x, min_y, max_x, max_y)
+    return {"frame": int(frame_index), "touches_edge": touches, "visible_pixels": int(visible), "bbox": bbox, "left": int(left), "right": int(right), "top": int(top), "bottom": int(bottom)}
+
+
+def _warn_capture_edges(settings, edge: dict, report_fn=None):
+    if edge.get("touches_edge"):
+        msg = (f"Capture guard: visible alpha touches frame edge on frame {edge.get('frame', 0)} "
+               f"L/R/T/B={edge.get('left',0)}/{edge.get('right',0)}/{edge.get('top',0)}/{edge.get('bottom',0)}; "
+               "increase VID Size or manually adjust model/camera in the fixed template scene if clipping is intentional/visible.")
+        _append_log(settings, msg)
+        if report_fn is not None:
+            try:
+                report_fn({"WARNING"}, msg)
+            except Exception:
+                pass
+
+
+
+def _render_current_rgba(context, *, frame_index: int = 0, do_render: bool = True):
+    """Capture the Blender render buffer without changing scene materials."""
+    from .render.capture import render_current_rgba
+
+    width, height, rgba = render_current_rgba(context, do_render=do_render)
+    edge = _alpha_edge_report(width, height, rgba, frame_index)
+    edge["attempt"] = 1
+    edge["guard_attempt"] = 1
+    edge["guard_attempts"] = 1
+    edge["expanded_count"] = 0
+    try:
+        cam = getattr(context.scene, "camera", None)
+        edge["ortho_scale"] = float(cam.data.ortho_scale) if cam is not None and hasattr(cam, "data") else None
+    except Exception:
+        edge["ortho_scale"] = None
+    return width, height, rgba, edge
+
+
+
+
+
+
+
+def _is_object_core_mode(settings) -> bool:
+    """Return whether the selected profile renders a solid 3D object."""
+    return str(getattr(settings, "writer_mode", "")) == "OBJECT_PSEUDO3D"
+
+
+
+
+def _map_export_direction(settings, exported_index: int, direction_count: int) -> int:
+    """Map each output view directly to its turntable direction."""
+    count = max(1, int(direction_count or 1))
+    return int(exported_index) % count
+
+
+def _resolve_export_objects(context, settings):
+    # Object 3D defaults to the core P8 REAL + ZBuffer path.  Material and
+    # Normals are optional side-streams and are never forced by the export path.
+    if _is_object_core_mode(settings):
+        from .scene_setup import object_core_objects
+        return object_core_objects(context)
+    from .scene_setup import exportable_objects
+    # Single-scene workflow: use the complete renderable model set.  Camera
+    # Framing is not inferred from this set; it is only the export set.
+    return exportable_objects(context, selected_only=False)
+
+
+
+def _iter_direction_rig_datablocks():
+    """Yield camera-rig object/data blocks whose animation can override manual turns.
+
+    Ordinary Direction VID export renders one fixed scene frame while the
+    exporter rotates the camera pivot for every direction. If a saved
+    scene/template has keyframes or drivers on the camera rig, Blender evaluates
+    them during render and can snap the rig back. This guard mutes animation
+    only on the camera pivot and camera/target objects; model animation and all
+    scene lights remain untouched.
+    """
+    import bpy
+    from .scene_setup import get_camera_pivot
+    objects = (
+        get_camera_pivot(),
+        bpy.data.objects.get("Camera (Game) render"),
+        bpy.data.objects.get("Camera (Game) render.Target"),
+    )
+    seen = set()
+    for obj in objects:
+        if obj is None:
+            continue
+        name = obj.name
+        for datablock in (obj, getattr(obj, "data", None)):
+            if datablock is None:
+                continue
+            key = id(datablock)
+            if key in seen:
+                continue
+            seen.add(key)
+            yield name, datablock
+
+
+def _mute_direction_rig_animation(context, settings):
+    """Temporarily mute camera-rig actions/drivers for Direction VID export."""
+    state = []
+    muted = []
+    for label, datablock in _iter_direction_rig_datablocks():
+        try:
+            ad = getattr(datablock, "animation_data", None)
+        except Exception:
+            ad = None
+        if ad is None:
+            continue
+        item = {
+            "label": label,
+            "datablock": datablock,
+            "action": getattr(ad, "action", None),
+            "drivers": [],
+            "tracks": [],
+        }
+        try:
+            for fc in list(getattr(ad, "drivers", []) or []):
+                item["drivers"].append((fc, bool(getattr(fc, "mute", False))))
+                fc.mute = True
+        except Exception:
+            pass
+        try:
+            for tr in list(getattr(ad, "nla_tracks", []) or []):
+                item["tracks"].append((tr, bool(getattr(tr, "mute", False))))
+                tr.mute = True
+        except Exception:
+            pass
+        if item["action"] is not None:
+            try:
+                ad.action = None
+            except Exception:
+                pass
+        if item["action"] is not None or item["drivers"] or item["tracks"]:
+            state.append(item)
+            muted.append(label)
+    if muted:
+        try:
+            _append_log(settings, "Direction rig animation guard: muted camera-rig keyframes/drivers on " + ", ".join(sorted(set(muted))))
+        except Exception:
+            pass
+        try:
+            context.view_layer.update()
+        except Exception:
+            pass
+    return state
+
+
+def _restore_direction_rig_animation(state):
+    for item in reversed(state or []):
+        datablock = item.get("datablock")
+        if datablock is None:
+            continue
+        try:
+            ad = getattr(datablock, "animation_data", None)
+        except Exception:
+            ad = None
+        if ad is None:
+            continue
+        try:
+            ad.action = item.get("action")
+        except Exception:
+            pass
+        for fc, old_mute in item.get("drivers", []):
+            try:
+                fc.mute = bool(old_mute)
+            except Exception:
+                pass
+        for tr, old_mute in item.get("tracks", []):
+            try:
+                tr.mute = bool(old_mute)
+            except Exception:
+                pass
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+def _begin_object_core_isolation(context, settings, objects):
+    if not _is_object_core_mode(settings):
+        return []
+    from .scene_setup import begin_object_render_isolation
+    states = begin_object_render_isolation(context, objects)
+    _append_log(settings, f"Object Core isolation active: target_objects={len(objects)}, hidden_non_targets={len(states)}")
+    return states
+
+
+def _restore_object_core_isolation(context, states):
+    if states:
+        from .scene_setup import restore_object_render_isolation
+        restore_object_render_isolation(context, states)
+
+
+class AS1VID_OT_export_current_frame:
+    bl_idname = "as1vid.export_current_frame"
+    bl_label = "Render Current Frame to VID"
+    bl_description = "Render current camera and write one Locoland HEAD+PAL+DATA VID"
+    bl_options = {"REGISTER"}
+
+    def execute(self, context):
+        from .vid.writer import write_as1_vid
+        settings = context.scene.as1_vid_export
+        settings.render_log = ""
+        path = _require_output_path_selected(context, settings, self)
+        if not path:
+            return {"CANCELLED"}
+        if not _preflight_or_report(context, settings, self, path, operation="single_frame", needs_camera=True):
+            return {"CANCELLED"}
+        isolation = []
+        progress_started = False
+        success = False
+        try:
+            _ensure_supported_baseline_format(settings)
+            _begin_export_progress(context, settings, "Single frame export", 4, "Preparing scene")
+            progress_started = True
+            _append_log(settings, f"Export current frame started: {path}; writer_mode={getattr(settings, 'writer_mode', 'SAFE_SPRITE_BASELINE')}")
+            _apply_locoland_camera_calibration(context, settings, 1)
+            from .scene_setup import apply_as1_render_setup
+            apply_as1_render_setup(context)
+            objs = _resolve_export_objects(context, settings)
+            if not objs:
+                raise RuntimeError("No export objects found")
+            isolation = _begin_object_core_isolation(context, settings, objs)
+            _append_log(settings, "Camera framing: selected camera prepared; no per-frame recenter")
+            _append_log(settings, f"Rendering current frame, size={context.scene.render.resolution_x}x{context.scene.render.resolution_y}, camera={context.scene.camera.name if context.scene.camera else 'None'}")
+            _update_export_progress(context, settings, 1, 4, "Rendering color pass")
+            width, height, rgba, edge_report = _render_current_rgba(context, frame_index=0, do_render=settings.render_before_export)
+            _update_export_progress(context, settings, 2, 4, "Capturing payload")
+            _append_log(settings, f"Render captured: {width}x{height}, bytes={len(rgba)}, attempt={edge_report.get('attempt', 1)}/{edge_report.get('guard_attempts', 1)}, auto_expand_removed=1 expanded={edge_report.get('expanded_count', 0)}")
+            _warn_capture_edges(settings, edge_report, self.report)
+            z_frames = None
+            if _as1_should_capture_z_words(settings):
+                from .render.depth_capture import capture_z_words_for_current_view
+                zres = capture_z_words_for_current_view(context, path, 0, rgba)
+                for warning in zres.warnings:
+                    _append_log(settings, warning)
+                    self.report({"WARNING"}, _compact_status_message(warning))
+                _append_log(settings, f"Inline VID-Z captured: min={zres.min_z_word}, max={zres.max_z_word}")
+                z_frames = [zres.z_words]
+            _update_export_progress(context, settings, 3, 4, "Writing VID")
+            result = write_as1_vid(path, settings, [rgba], width, height, zword_frames=z_frames)
+            _verify_vid_output_written(settings, result)
+            for w in result.warnings:
+                _append_log(settings, w)
+                self.report({"WARNING"}, _compact_status_message(w))
+            _append_log(settings, f"{result.message}; frames={result.frame_count}, size={result.width}x{result.height}")
+            _update_export_progress(context, settings, 4, 4, "Finished")
+            success = True
+            self.report({"INFO"}, _compact_status_message(f"{result.message}; frames={result.frame_count}, size={result.width}x{result.height}"))
+        except Exception as exc:
+            _append_log(settings, f"Export failed: {exc}")
+            self.report({"ERROR"}, f"Export failed: {exc}")
+            return {"CANCELLED"}
+        finally:
+            _restore_object_core_isolation(context, isolation)
+            if progress_started:
+                _end_export_progress(context, settings, success=success, note=("Export finished" if success else "Export stopped"))
+        return {"FINISHED"}
+
+
+class AS1VID_OT_render_directions:
+    bl_idname = "as1vid.render_directions"
+    bl_label = "Render Direction Sequence"
+    bl_description = "Rotate the camera pivot and export 8/16/32 direction frames to one VID"
+    bl_options = {"REGISTER"}
+
+    direction_count: None
+
+    def execute(self, context):
+        from .scene_setup import get_camera_pivot, rotate_camera_pivot_for_direction
+        from .vid.writer import write_as1_vid
+        settings = context.scene.as1_vid_export
+        settings.render_log = ""
+        path = _require_output_path_selected(context, settings, self)
+        if not path:
+            return {"CANCELLED"}
+        if not _preflight_or_report(context, settings, self, path, operation="directions", needs_camera=True):
+            return {"CANCELLED"}
+        wm = context.window_manager
+        isolation = []
+        progress_started = False
+        success = False
+        rig_anim_guard = []
+        try:
+            _ensure_supported_baseline_format(settings)
+            requested_count = int(self.direction_count)
+            count = requested_count
+            settings.direction = count
+            _begin_export_progress(context, settings, f"Direction export ({count} dirs)", max(1, count + 1), "Preparing scene")
+            progress_started = True
+            _append_log(settings, f"Direction export started: directions={count}, requested={requested_count}, path={path}; writer_mode={getattr(settings, 'writer_mode', 'SAFE_SPRITE_BASELINE')}")
+            _apply_locoland_camera_calibration(context, settings, count)
+            from .scene_setup import apply_as1_render_setup
+            apply_as1_render_setup(context)
+            pivot = get_camera_pivot()
+            base_pivot_loc = pivot.location.copy() if pivot else None
+            base_pivot_rot = pivot.rotation_euler.copy() if pivot else None
+            old_scene_frame = int(getattr(context.scene, "frame_current", 0))
+            rig_anim_guard = _mute_direction_rig_animation(context, settings)
+            # Re-apply the sampled base transform after muting rig animation so
+            # render-time depsgraph evaluation cannot snap the camera back.
+            if pivot and base_pivot_loc is not None:
+                pivot.location = base_pivot_loc.copy()
+            if pivot and base_pivot_rot is not None:
+                try:
+                    pivot.rotation_mode = "XYZ"
+                except Exception:
+                    pass
+                pivot.rotation_euler = base_pivot_rot.copy()
+            try:
+                context.view_layer.update()
+            except Exception:
+                pass
+            frame_objects = _resolve_export_objects(context, settings)
+            if not frame_objects:
+                raise RuntimeError("No export objects found")
+            # Ordinary VID direction export must rotate the camera rig, not consume
+            # the timeline as animation frames. Normal Direction export always keeps
+            # one scene frame and produces views by rotating the camera rig.
+            fixed_scene_frame = int(getattr(context.scene, "frame_current", old_scene_frame))
+            _append_log(settings, f"Direction export source: ordinary VID; fixed scene frame {fixed_scene_frame}; LocolandCameraPivot rotates for all {count} directions.")
+            isolation = _begin_object_core_isolation(context, settings, frame_objects)
+            frames = []
+            z_frames = []
+            width = height = None
+            wm.progress_begin(0, count)
+            for i in range(count):
+                wm.progress_update(i)
+                _update_export_progress(context, settings, i, max(1, count + 1), f"Rendering direction {i + 1}/{count}")
+                if pivot and base_pivot_loc is not None:
+                    pivot.location = base_pivot_loc.copy()
+                # Keep ordinary VID direction export on one scene frame.
+                # Animation VID export has its own operator; this operator is
+                # the Max-style camera turntable.
+                try:
+                    if int(getattr(context.scene, "frame_current", fixed_scene_frame)) != fixed_scene_frame:
+                        context.scene.frame_set(fixed_scene_frame)
+                except Exception:
+                    pass
+                source_di, source_count = _map_export_direction(settings, i, count), count
+                rotate_camera_pivot_for_direction(context, source_di, source_count, base_rotation=base_pivot_rot)
+                base_z_deg = (base_pivot_rot.z if base_pivot_rot is not None else 0.0) * 180.0 / 3.141592653589793
+                angle = base_z_deg + 360.0 * source_di / max(1, source_count)
+                _append_log(settings, f"Rendering direction {i + 1}/{count} from source view {source_di + 1}/{source_count}, angle={angle:.3f} deg")
+                _append_log(settings, f"Camera framing: no per-direction recenter for exported dir {i + 1}/{count}")
+                w, h, rgba, edge_report = _render_current_rgba(context, frame_index=i, do_render=True)
+                _append_log(settings, f"Captured direction {i + 1}/{count}: {w}x{h}, bytes={len(rgba)}, attempt={edge_report.get('attempt', 1)}/{edge_report.get('guard_attempts', 1)}, auto_expand_removed=1 expanded={edge_report.get('expanded_count', 0)}")
+                _warn_capture_edges(settings, edge_report, self.report)
+                if width is None:
+                    width, height = w, h
+                elif width != w or height != h:
+                    raise RuntimeError("Render resolution changed during direction sequence")
+                frames.append(rgba)
+                if _as1_should_capture_z_words(settings):
+                    from .render.depth_capture import capture_z_words_for_current_view
+                    zres = capture_z_words_for_current_view(context, path, i, rgba)
+                    for warning in zres.warnings:
+                        _append_log(settings, warning)
+                        self.report({"WARNING"}, _compact_status_message(warning))
+                    z_frames.append(zres.z_words)
+                    _append_log(settings, f"Captured Z direction {i + 1}/{count}: min={zres.min_z_word}, max={zres.max_z_word}")
+            wm.progress_update(count)
+            _update_export_progress(context, settings, count, max(1, count + 1), "Writing VID")
+            result = write_as1_vid(path, settings, frames, width, height, zword_frames=(z_frames if z_frames else None))
+            _verify_vid_output_written(settings, result)
+            for wmsg in result.warnings:
+                _append_log(settings, wmsg)
+                self.report({"WARNING"}, _compact_status_message(wmsg))
+            _append_log(settings, f"{result.message}; directions={count}, size={width}x{height}, frames={result.frame_count}")
+            _update_export_progress(context, settings, count + 1, max(1, count + 1), "Finished")
+            success = True
+            self.report({"INFO"}, _compact_status_message(f"{result.message}; directions={count}, size={width}x{height}"))
+        except Exception as exc:
+            _append_log(settings, f"Direction export failed: {exc}")
+            self.report({"ERROR"}, f"Direction export failed: {exc}")
+            return {"CANCELLED"}
+        finally:
+            _restore_object_core_isolation(context, isolation)
+            try:
+                _restore_direction_rig_animation(rig_anim_guard)
+            except Exception:
+                pass
+            try:
+                wm.progress_end()
+            except Exception:
+                pass
+            try:
+                if 'old_scene_frame' in locals():
+                    context.scene.frame_set(int(old_scene_frame))
+            except Exception:
+                pass
+            try:
+                if 'pivot' in locals() and pivot is not None:
+                    if 'base_pivot_loc' in locals() and base_pivot_loc is not None:
+                        pivot.location = base_pivot_loc.copy()
+                    if 'base_pivot_rot' in locals() and base_pivot_rot is not None:
+                        pivot.rotation_euler = base_pivot_rot.copy()
+            except Exception:
+                pass
+            if progress_started:
+                _end_export_progress(context, settings, success=success, note=("Export finished" if success else "Export stopped"))
+        return {"FINISHED"}
+
+
+
+class AS1VID_OT_render_animation:
+    bl_idname = "as1vid.render_animation"
+    bl_label = "Animation"
+    bl_description = (
+        "Render every Blender timeline frame from Scene Start to Scene End into one VID. "
+        "Uses the current camera view without rotating directions or animation slots."
+    )
+    bl_options = {"REGISTER"}
+
+    def _start_modal(self, context):
+        settings = context.scene.as1_vid_export
+        settings.render_log = ""
+        if bool(getattr(settings, "export_busy", False)):
+            self.report({"WARNING"}, "Another export is already running")
+            return {"CANCELLED"}
+
+        path = _require_output_path_selected(context, settings, self)
+        if not path:
+            return {"CANCELLED"}
+        if not _preflight_or_report(context, settings, self, path, operation="animation", needs_camera=True):
+            return {"CANCELLED"}
+        if os.path.exists(path) and not bool(getattr(settings, "animation_overwrite_output", True)):
+            self.report({"ERROR"}, "Output VID already exists and Overwrite Output is OFF")
+            return {"CANCELLED"}
+
+        scene = context.scene
+        first = int(scene.frame_start)
+        last = int(scene.frame_end)
+        # Animation means every integer frame in the Blender scene range.
+        # Do not use direction counts, animation slots, or frame skipping.
+        frames = list(range(first, last + 1))
+        if not frames:
+            self.report({"ERROR"}, "The Blender scene has an empty frame range")
+            return {"CANCELLED"}
+
+        old_render_settings = None
+        try:
+            _ensure_supported_baseline_format(settings)
+            # Keep the add-on's selected sprite dimensions, but do not alter the
+            # active camera, camera pivot, lights, model transforms or direction.
+            # Snapshot scene render settings before applying the export size.
+            old_render_settings = {
+                "resolution_x": int(scene.render.resolution_x),
+                "resolution_y": int(scene.render.resolution_y),
+                "resolution_percentage": int(scene.render.resolution_percentage),
+                "film_transparent": bool(scene.render.film_transparent),
+            }
+            self._old_render_settings = old_render_settings
+            scene.render.resolution_percentage = 100
+            scene.render.resolution_x = int(settings.render_width)
+            scene.render.resolution_y = int(settings.render_height)
+            scene.render.film_transparent = True
+        except Exception as exc:
+            if old_render_settings:
+                try:
+                    scene.render.resolution_x = old_render_settings["resolution_x"]
+                    scene.render.resolution_y = old_render_settings["resolution_y"]
+                    scene.render.resolution_percentage = old_render_settings["resolution_percentage"]
+                    scene.render.film_transparent = old_render_settings["film_transparent"]
+                except Exception:
+                    pass
+            self.report({"ERROR"}, f"Animation setup failed: {exc}")
+            return {"CANCELLED"}
+
+        self._scene = scene
+        self._settings = settings
+        self._old_direction = int(getattr(settings, "direction", 1))
+        settings.direction = 1
+        self._output_path = path
+        self._frames = frames
+        self._frame_index = 0
+        self._rgba_frames = []
+        self._zword_frames = [] if _as1_should_capture_z_words(settings) else None
+        self._width = None
+        self._height = None
+        self._old_frame = int(scene.frame_current)
+        self._render_session = None
+        self._timer = None
+        self._window_manager = context.window_manager
+        self._isolation = []
+        # Blender 5.3 TIMER events may not expose an ``event.timer`` handle.
+        # Throttle accepted TIMER events by monotonic time as a cross-version
+        # fallback while retaining handle filtering on versions that provide it.
+        self._last_timer_tick = 0.0
+        self._timer_interval = 0.05
+        self._progress_started = False
+        self._finished = False
+        self._cancel_requested = False
+
+        try:
+            _begin_export_progress(
+                context, settings, "Animation export", len(frames),
+                f"Rendering Blender frames {first}–{last}",
+            )
+            self._progress_started = True
+            _append_log(
+                settings,
+                f"Timeline animation started: frames={first}-{last}; step=1; "
+                f"count={len(frames)}; camera and direction remain unchanged; output={os.path.basename(path)}",
+            )
+            export_objects = _resolve_export_objects(context, settings)
+            if not export_objects:
+                raise RuntimeError("No export objects found")
+            self._isolation = _begin_object_core_isolation(context, settings, export_objects)
+            self._timer = self._window_manager.event_timer_add(0.05, window=context.window)
+            self._window_manager.modal_handler_add(self)
+            self._start_next_frame(context)
+            return {"RUNNING_MODAL"}
+        except Exception as exc:
+            return self._finish(context, success=False, note=f"Animation start failed: {exc}")
+
+    def invoke(self, context, event):
+        return self._start_modal(context)
+
+    def execute(self, context):
+        return self._start_modal(context)
+
+    def _start_next_frame(self, context):
+        if self._cancel_requested:
+            return
+        if self._frame_index >= len(self._frames):
+            self._write_final_vid(context)
+            return
+
+        from .render.capture import begin_render_capture_async
+        frame_number = int(self._frames[self._frame_index])
+        self._scene.frame_set(frame_number)
+        context.view_layer.update()
+        _update_export_progress(
+            context, self._settings, self._frame_index, len(self._frames),
+            f"Rendering Blender frame {frame_number} ({self._frame_index + 1}/{len(self._frames)})",
+        )
+        _append_log(self._settings, f"Animation frame render: scene_frame={frame_number}")
+        self._render_session = begin_render_capture_async(
+            context, label=f"animation frame {frame_number}"
+        )
+
+    def _consume_rendered_frame(self, context):
+        from .render.capture import finish_render_capture_async
+        session = self._render_session
+        self._render_session = None
+        width, height, rgba = finish_render_capture_async(context, session)
+        if self._width is None:
+            self._width, self._height = width, height
+        elif (self._width, self._height) != (width, height):
+            raise RuntimeError("Render resolution changed during animation capture")
+
+        frame_index = self._frame_index
+        if self._zword_frames is not None:
+            # Inline VID-Z is intrinsic to the selected Object with Z profile.
+            # It is captured for this same timeline frame; no camera directions
+            # or additional animation ranges are generated.
+            from .render.depth_capture import capture_z_words_for_current_view
+            z_result = capture_z_words_for_current_view(
+                context, self._output_path, frame_index, rgba
+            )
+            for warning in z_result.warnings:
+                _append_log(self._settings, warning)
+                self.report({"WARNING"}, _compact_status_message(warning))
+            if z_result.z_words is None:
+                raise RuntimeError("Object with Z did not produce depth data for the current animation frame")
+            self._zword_frames.append(z_result.z_words)
+
+        self._rgba_frames.append(rgba)
+        self._frame_index += 1
+        _update_export_progress(
+            context, self._settings, self._frame_index, len(self._frames),
+            f"Rendered {self._frame_index}/{len(self._frames)} Blender frames",
+        )
+        try:
+            self._window_manager.progress_update(self._frame_index)
+        except Exception:
+            pass
+        _append_log(
+            self._settings,
+            f"Animation frame captured: scene_frame={self._frames[frame_index]}; "
+            f"image={width}x{height}; output_frame={frame_index}",
+        )
+
+    def _write_final_vid(self, context):
+        from .vid.writer import write_as1_vid
+        if self._cancel_requested:
+            return
+        if not self._rgba_frames:
+            raise RuntimeError("Animation export produced no rendered frames")
+        if len(self._rgba_frames) != len(self._frames):
+            raise RuntimeError(
+                f"Animation capture count mismatch: expected {len(self._frames)}, "
+                f"captured {len(self._rgba_frames)}"
+            )
+        _update_export_progress(
+            context, self._settings, len(self._frames), len(self._frames),
+            "Writing animation VID",
+        )
+        _append_log(
+            self._settings,
+            f"Writing timeline animation VID: frames={len(self._rgba_frames)}; "
+            f"size={self._width}x{self._height}; output={os.path.basename(self._output_path)}",
+        )
+        result = write_as1_vid(
+            self._output_path,
+            self._settings,
+            self._rgba_frames,
+            self._width,
+            self._height,
+            zword_frames=self._zword_frames,
+        )
+        _verify_vid_output_written(self._settings, result)
+        if result.frame_count != len(self._frames):
+            raise RuntimeError(
+                f"Animation VID frame count mismatch: expected {len(self._frames)}, "
+                f"wrote {result.frame_count}"
+            )
+        _append_log(
+            self._settings,
+            f"Animation VID written: frames={result.frame_count}; "
+            f"source_range={self._frames[0]}-{self._frames[-1]}; "
+            f"size={self._width}x{self._height}",
+        )
+        self._finish(
+            context,
+            success=True,
+            note=f"Animation finished: {result.frame_count} frames",
+            report_message=f"Animation VID written: {result.frame_count} frames",
+        )
+
+    def _finish(self, context, *, success: bool, note: str, report_message: str = ""):
+        if getattr(self, "_finished", False):
+            return {"FINISHED" if success else "CANCELLED"}
+        self._finished = True
+        try:
+            session = getattr(self, "_render_session", None)
+            if session is not None:
+                state = session.get("state", {})
+                if not state.get("done"):
+                    # Do not delete the EXR directory while Blender is still
+                    # rendering into it. Let Blender finish/cancel the render
+                    # before releasing its output path and handlers.
+                    self._cancel_requested = True
+                    state["cancel_requested"] = True
+                    self._finished = False
+                    return {"RUNNING_MODAL"}
+                from .render.capture import cancel_render_capture_async
+                cancel_render_capture_async(context, session)
+                self._render_session = None
+        except Exception:
+            pass
+        try:
+            _restore_object_core_isolation(context, getattr(self, "_isolation", []))
+            self._isolation = []
+        except Exception:
+            pass
+        try:
+            scene = getattr(self, "_scene", None)
+            old_render = getattr(self, "_old_render_settings", None)
+            if scene is not None and old_render:
+                scene.render.resolution_x = old_render["resolution_x"]
+                scene.render.resolution_y = old_render["resolution_y"]
+                scene.render.resolution_percentage = old_render["resolution_percentage"]
+                scene.render.film_transparent = old_render["film_transparent"]
+            if scene is not None:
+                scene.frame_set(int(self._old_frame))
+                context.view_layer.update()
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "_old_direction"):
+                self._settings.direction = int(self._old_direction)
+        except Exception:
+            pass
+        try:
+            timer = getattr(self, "_timer", None)
+            if timer is not None:
+                self._window_manager.event_timer_remove(timer)
+                self._timer = None
+        except Exception:
+            pass
+        if getattr(self, "_progress_started", False):
+            _end_export_progress(context, self._settings, success=success, note=note)
+            self._progress_started = False
+        if report_message:
+            self.report({"INFO"}, report_message)
+        elif not success:
+            self.report({"WARNING" if self._cancel_requested else "ERROR"}, note)
+        return {"FINISHED" if success else "CANCELLED"}
+
+    def modal(self, context, event):
+        if event.type == "ESC" and event.value == "PRESS":
+            self._cancel_requested = True
+            _append_log(self._settings, "Animation export cancellation requested by Escape")
+            session = getattr(self, "_render_session", None)
+            if session is not None and not session.get("state", {}).get("done", False):
+                # Let Blender's own modal render operator receive Escape and
+                # cancel its render job. We clean the EXR/session after its
+                # render_cancel/render_complete handler reports completion.
+                session.setdefault("state", {})["cancel_requested"] = True
+                return {"PASS_THROUGH"}
+            return self._finish(context, success=False, note="Animation export cancelled by user")
+
+        if event.type != "TIMER":
+            return {"PASS_THROUGH"}
+
+        # ``Event.timer`` is not present on all supported Blender builds
+        # (including some Blender 5.3 event paths). Use it when available,
+        # otherwise accept TIMER events and throttle them to our timer cadence.
+        event_timer = getattr(event, "timer", None)
+        if event_timer is not None and event_timer != self._timer:
+            return {"PASS_THROUGH"}
+        now = time.monotonic()
+        if now - getattr(self, "_last_timer_tick", 0.0) < getattr(self, "_timer_interval", 0.05) * 0.8:
+            return {"PASS_THROUGH"}
+        self._last_timer_tick = now
+
+        if self._cancel_requested:
+            session = getattr(self, "_render_session", None)
+            if session is not None and not session.get("state", {}).get("done", False):
+                return {"RUNNING_MODAL"}
+            return self._finish(context, success=False, note="Animation export cancelled by user")
+
+        try:
+            if self._render_session is not None:
+                from .render.capture import async_render_capture_done
+                if not async_render_capture_done(self._render_session):
+                    return {"RUNNING_MODAL"}
+                state = self._render_session.get("state", {})
+                if state.get("cancelled"):
+                    from .render.capture import cancel_render_capture_async
+                    cancel_render_capture_async(context, self._render_session)
+                    self._render_session = None
+                    return self._finish(context, success=False, note="Blender render cancelled")
+                self._consume_rendered_frame(context)
+
+            if self._frame_index < len(self._frames):
+                self._start_next_frame(context)
+                return {"RUNNING_MODAL"}
+
+            self._write_final_vid(context)
+            return {"FINISHED"}
+        except Exception as exc:
+            _append_log(self._settings, f"Animation export failed: {exc}")
+            return self._finish(context, success=False, note=f"Animation export failed: {exc}")
+
+
+def make_classes():
+    """Create and return the Blender operator classes used by the add-on."""
+    import bpy
+    from bpy.props import EnumProperty, IntProperty, StringProperty
+
+    class _UpdateLight(AS1VID_OT_update_light, bpy.types.Operator):
+        pass
+
+    class _ApplyExportPreset(AS1VID_OT_apply_export_preset, bpy.types.Operator):
+        pass
+
+    class _ApplyCamera(AS1VID_OT_apply_camera, bpy.types.Operator):
+        pass
+
+    class _CenterObjectToScene(AS1VID_OT_center_object_to_scene, bpy.types.Operator):
+        pass
+
+    class _LoadCameraBackground(AS1VID_OT_load_camera_background, bpy.types.Operator):
+        filepath: StringProperty(name="Image File", subtype="FILE_PATH")
+        filter_glob: StringProperty(
+            default="*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.tga;*.exr;*.hdr",
+            options={"HIDDEN"},
+        )
+
+    class _ExportCurrentFrame(AS1VID_OT_export_current_frame, bpy.types.Operator):
+        pass
+
+    class _RenderDirections(AS1VID_OT_render_directions, bpy.types.Operator):
+        direction_count: IntProperty(name="Direction Count", default=8, min=1, max=32)
+
+    class _RenderAnimation(AS1VID_OT_render_animation, bpy.types.Operator):
+        pass
+
+    return [
+        _UpdateLight,
+        _ApplyExportPreset,
+        _ApplyCamera,
+        _CenterObjectToScene,
+        _LoadCameraBackground,
+        _ExportCurrentFrame,
+        _RenderDirections,
+        _RenderAnimation,
+    ]
