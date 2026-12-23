@@ -19,10 +19,10 @@ Based on **AS1 VID Exporter** made by **Romalu86**: https://www.moddb.com/games/
 ## Installation
 
 1. Download the latest plugin ZIP (first button button) release from [releases section]("https://github.com/paulevsGitch/Locoland-VID-Exporter/releases")
-1. In Blender, open **Edit → Preferences → Add-ons**.
-2. Choose **Install from Disk** and select downloaded ZIP file.
-3. Enable **Locoland VID Exporter** if it will not activate automatically.
-4. Open the 3D View sidebar with `N` and select the **Locoland VID** tab.
+2. In Blender, open **Edit → Preferences → Add-ons**.
+3. Choose **Install from Disk** and select downloaded ZIP file.
+4. Enable **Locoland VID Exporter** if it will not activate automatically.
+5. Open the 3D View sidebar with `N` and select the **Locoland VID** tab.
 
 ## Export workflow
 
