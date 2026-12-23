@@ -18,7 +18,7 @@ Based on **AS1 VID Exporter** made by **Romalu86**: https://www.moddb.com/games/
 
 ## Installation
 
-1. Download the latest ZIP (source code button) release from [releases section]("https://github.com/paulevsGitch/Locoland-VID-Exporter/releases")
+1. Download the latest plugin ZIP (first button button) release from [releases section]("https://github.com/paulevsGitch/Locoland-VID-Exporter/releases")
 1. In Blender, open **Edit → Preferences → Add-ons**.
 2. Choose **Install from Disk** and select downloaded ZIP file.
 3. Enable **Locoland VID Exporter** if it will not activate automatically.
