@@ -166,7 +166,7 @@ def main() -> int:
                 f"Build archive not found: {artifact}\nRun the VS Code task 'Build' before publishing a release."
             )
 
-        release_notes = f"## What's Changed\n\n{changes}\n"
+        release_notes = f"**Changes:**\n\n{changes}\n"
         create_or_reuse_tag(tag, release_title)
 
         # A temporary UTF-8 notes file avoids shell-quoting issues for Markdown.
