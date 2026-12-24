@@ -1,19 +1,21 @@
 # SPDX-License-Identifier: MIT
+"""Capture inline VID-Z from Cycles' world-space Position pass."""
 from __future__ import annotations
-
-from .display import begin_visual_render, restore_render_display, render_with_ui_feedback
 
 import glob
 import math
 import os
+import shutil
 import tempfile
 from dataclasses import dataclass, field
 
-from .depth_utils import _camera_depth_range, _iter_check_objects
+from .display import begin_visual_render, restore_render_display, render_with_ui_feedback
 
 
 @dataclass
 class ZCaptureResult:
+    """Result and diagnostics for one frame's inline depth words."""
+
     width: int
     height: int
     z_words: bytearray
@@ -22,19 +24,19 @@ class ZCaptureResult:
     far: float = 0.0
     min_z_word: int = 0
     max_z_word: int = 0
-    method: str = ""
+    method: str = "cycles-world-position-pass"
 
 
-def _pack_zword_from_depth(depth: float) -> int:
-    """Pack renderer camera-space Z with the original vid.bmi formula."""
-    if not math.isfinite(depth):
+def _pack_zword_from_depth(depth_pixels: float) -> int:
+    """Pack projected world height in pixels using the legacy VID-Z scale."""
+    if not math.isfinite(depth_pixels):
         return 0
-    depth = max(0.0, float(depth))
-    zw = int(math.floor(depth * 8.0 + 1024.0))
-    return max(0, min(65535, zw))
+    value = max(0.0, float(depth_pixels))
+    return max(0, min(65535, int(math.floor(value * 8.0 + 1024.0))))
 
 
 def _source_alpha_visible(source_rgba: bytes | bytearray | None, pixel_index: int, threshold: int = 8) -> bool:
+    """Mask data passes to pixels visible in the final color render."""
     if source_rgba is None:
         return True
     try:
@@ -43,21 +45,24 @@ def _source_alpha_visible(source_rgba: bytes | bytearray | None, pixel_index: in
         return False
 
 
-def _fill_missing_depths_nearest(width: int, height: int, visible: bytes | bytearray, depths: list[float], fallback_depth: float, max_radius: int = 4) -> tuple[int, int]:
-    """Fill visible pixels that missed ray/Z sampling from nearest valid neighbours.
-
-    The previous average fill could create bright/dark stripes on alpha edges when
-    semi-transparent border pixels had no geometry hit.  Neighbour fill keeps
-    the edge depth continuous with the adjacent valid surface; average fill is
-    used only when no nearby valid sample exists.
-    """
+def _fill_missing_depths_nearest(
+    width: int,
+    height: int,
+    visible: bytes | bytearray,
+    depths: list[float],
+    fallback_depth: float,
+    max_radius: int = 4,
+) -> tuple[int, int]:
+    """Fill visible edge pixels where the non-antialiased Position pass has no sample."""
     total = min(width * height, len(depths), len(visible))
     valid = [False] * total
     for i in range(total):
-        d = float(depths[i] or 0.0)
-        valid[i] = bool(visible[i]) and math.isfinite(d) and d > 0.0
+        value = float(depths[i])
+        # Zero is a valid height on the world ground plane.
+        valid[i] = bool(visible[i]) and math.isfinite(value) and value >= 0.0
+
     nearest_count = 0
-    average_count = 0
+    fallback_count = 0
     for i in range(total):
         if not visible[i] or valid[i]:
             continue
@@ -65,532 +70,742 @@ def _fill_missing_depths_nearest(width: int, height: int, visible: bytes | bytea
         y = i // width
         chosen = None
         for radius in range(1, max(1, int(max_radius)) + 1):
-            vals = []
-            y0 = max(0, y - radius)
-            y1 = min(height - 1, y + radius)
-            x0 = max(0, x - radius)
-            x1 = min(width - 1, x + radius)
-            for yy in range(y0, y1 + 1):
-                for xx in range(x0, x1 + 1):
+            samples = []
+            for yy in range(max(0, y - radius), min(height - 1, y + radius) + 1):
+                for xx in range(max(0, x - radius), min(width - 1, x + radius) + 1):
                     if max(abs(xx - x), abs(yy - y)) != radius:
                         continue
                     ni = yy * width + xx
                     if ni < total and valid[ni]:
-                        vals.append(float(depths[ni]))
-            if vals:
-                chosen = sum(vals) / len(vals)
+                        samples.append(float(depths[ni]))
+            if samples:
+                chosen = sum(samples) / len(samples)
                 nearest_count += 1
                 break
         if chosen is None:
-            chosen = float(fallback_depth)
-            average_count += 1
+            chosen = max(0.0, float(fallback_depth))
+            fallback_count += 1
         depths[i] = float(chosen)
         valid[i] = True
-    return nearest_count, average_count
-
-
-def _write_zword(z_words: bytearray, pixel_index: int, zw: int) -> None:
-    z_words[pixel_index * 2] = zw & 0xFF
-    z_words[pixel_index * 2 + 1] = (zw >> 8) & 0xFF
-
+    return nearest_count, fallback_count
 
 
 def _expected_render_size(scene) -> tuple[int, int]:
     width = int(scene.render.resolution_x * scene.render.resolution_percentage / 100)
     height = int(scene.render.resolution_y * scene.render.resolution_percentage / 100)
     if width <= 0 or height <= 0:
-        raise RuntimeError("Invalid render resolution for Z capture")
+        raise RuntimeError("Invalid render resolution for VID-Z capture")
     return width, height
 
 
-def _find_z_output_file(tmpdir: str, prefix: str) -> str:
-    patterns = [
-        os.path.join(tmpdir, prefix + "*.exr"),
-        os.path.join(tmpdir, prefix + "*"),
+def _find_position_output_file(tmpdir: str, prefix: str) -> str:
+    candidates = [
+        path for path in glob.glob(os.path.join(tmpdir, prefix + "*.exr"))
+        if os.path.isfile(path) and os.path.getsize(path) > 0
     ]
-    candidates: list[str] = []
-    for pat in patterns:
-        candidates.extend(glob.glob(pat))
-    candidates = [p for p in candidates if os.path.isfile(p)]
     if not candidates:
-        raise RuntimeError("Compositor Z pass did not write an EXR file")
-    candidates.sort(key=lambda p: (os.path.getmtime(p), os.path.getsize(p)), reverse=True)
+        raise RuntimeError("Compositor Position pass did not write an OpenEXR file")
+    candidates.sort(key=lambda path: (os.path.getmtime(path), os.path.getsize(path)), reverse=True)
     return candidates[0]
 
 
-def _image_pixels_top_to_bottom(img, width: int, height: int) -> list[float]:
-    pixels = list(img.pixels[:])
-    if len(pixels) < width * height * 4:
-        raise RuntimeError(f"Z pass EXR has too few pixels: got {len(pixels)}, expected {width * height * 4}")
-    # Blender image pixels are bottom-to-top.  VID streams and source_rgba use top-to-bottom rows.
-    out = [0.0] * (width * height)
-    for y in range(height):
-        src_y = height - 1 - y
-        for x in range(width):
-            out[y * width + x] = float(pixels[(src_y * width + x) * 4])
-    return out
+def find_color_output_file(tmpdir: str, prefix: str) -> str:
+    """Find the temporary compositor EXR containing premultiplied RGBA color."""
+    candidates = [
+        path for path in glob.glob(os.path.join(tmpdir, prefix + "*.exr"))
+        if os.path.isfile(path) and os.path.getsize(path) > 0
+    ]
+    if not candidates:
+        raise RuntimeError(
+            "Temporary compositor did not write the premultiplied RGBA color OpenEXR"
+        )
+    candidates.sort(
+        key=lambda path: (os.path.getmtime(path), os.path.getsize(path)),
+        reverse=True,
+    )
+    return candidates[0]
 
 
 def _get_or_create_compositor_tree(bpy, scene):
-    """Return (tree, temp_tree) for Blender 4.x scene.node_tree and Blender 5.x compositing_node_group."""
-    # Blender 4.x and earlier: Scene owns the compositor node tree.
-    if hasattr(scene, "node_tree"):
-        try:
-            scene.use_nodes = True
-        except Exception:
-            pass
-        tree = getattr(scene, "node_tree", None)
-        if tree is None:
-            raise RuntimeError("Scene compositor node tree is unavailable")
-        return tree, None
+    """Return an isolated compositor tree, preserving the scene's original graph.
 
-    # Blender 5.x: compositor node tree became a standalone datablock assigned
-    # through Scene.compositing_node_group.  Do not use scene.node_tree here.
-    tree = getattr(scene, "compositing_node_group", None)
+    Blender 5.x stores the scene compositor as a standalone CompositorNodeTree.
+    Work on a temporary copy so user nodes, links and settings are never edited
+    by VID-Z capture. The caller restores the original pointer and deletes the
+    temporary datablock after the render, including on cancellation/errors.
+
+    Older Blender builds expose an internal scene.node_tree instead. That API
+    cannot be swapped for another tree, so temporary nodes are added there and
+    individually removed during cleanup.
+    """
+    if hasattr(scene, "compositing_node_group"):
+        original_tree = getattr(scene, "compositing_node_group", None)
+        temporary_tree = None
+        try:
+            if original_tree is not None:
+                temporary_tree = original_tree.copy()
+                temporary_tree.name = "LocolandVID_TEMP_Position_Compositor"
+            else:
+                temporary_tree = bpy.data.node_groups.new(
+                    name="LocolandVID_TEMP_Position_Compositor",
+                    type="CompositorNodeTree",
+                )
+            scene.compositing_node_group = temporary_tree
+            return temporary_tree, temporary_tree, None, original_tree
+        except Exception:
+            # Never leave the scene pointing at a half-created temporary tree.
+            try:
+                scene.compositing_node_group = original_tree
+            except Exception:
+                pass
+            if temporary_tree is not None:
+                try:
+                    bpy.data.node_groups.remove(temporary_tree, do_unlink=True)
+                except Exception:
+                    pass
+            raise
+
+    old_use_nodes = getattr(scene, "use_nodes", None)
+    scene.use_nodes = True
+    tree = getattr(scene, "node_tree", None)
     if tree is None:
-        tree = bpy.data.node_groups.new(name="LocolandVID_TEMP_ZPass_Compositor", type="CompositorNodeTree")
-        scene.compositing_node_group = tree
-        return tree, tree
-    return tree, None
+        raise RuntimeError("Scene compositor node tree is unavailable")
+    return tree, None, old_use_nodes, None
 
 
-def _set_file_output_path_compat(file_out, tmpdir: str, prefix: str) -> None:
-    """Set File Output node path on both Blender 4.x and Blender 5.x APIs."""
-    for attr, value in (("base_path", tmpdir), ("directory", tmpdir), ("file_name", prefix)):
+def _configure_file_output_node(
+    file_out, tmpdir: str, prefix: str, slot_name: str = "PositionZ"
+):
+    """Configure an RGBA OpenEXR output socket on Blender 5.x or older APIs."""
+    # Blender 5.0+ replaced the old File Slots collection with dynamic output
+    # items. A color socket stores the compositor's clamped Position.Z in the
+    # blue channel of a conventional RGBA EXR, which Blender can load directly.
+    output_items = getattr(file_out, "file_output_items", None)
+    if output_items is not None:
         try:
-            setattr(file_out, attr, value)
+            item = output_items.new("RGBA", slot_name)
+            try:
+                item.override_node_format = False
+                item.save_as_render = False
+            except Exception:
+                pass
+            file_out.directory = tmpdir
+            file_out.file_name = prefix
+            socket = file_out.inputs.get(item.name)
+            if socket is None:
+                raise RuntimeError(
+                    f"Blender File Output did not create its {slot_name} color input"
+                )
+            return socket
+        except Exception as exc:
+            raise RuntimeError(f"Could not configure Blender 5.x Position File Output: {exc}") from exc
+
+    # Blender 4.x and earlier use the original file_slots API.
+    try:
+        file_out.base_path = tmpdir
+        file_out.file_slots[0].path = prefix
+    except Exception as exc:
+        raise RuntimeError(f"Could not configure legacy Position File Output slot: {exc}") from exc
+    return file_out.inputs[0]
+
+
+def _interface_socket(tree, name: str, direction: str):
+    """Find a named interface socket on a Blender 5.x compositor group."""
+    interface = getattr(tree, "interface", None)
+    items = getattr(interface, "items_tree", ()) if interface is not None else ()
+    for item in items:
+        if (
+            getattr(item, "item_type", None) == "SOCKET"
+            and getattr(item, "name", None) == name
+            and getattr(item, "in_out", None) == direction
+        ):
+            return item
+    return None
+
+
+def _ensure_group_image_passthrough(tree, session: dict) -> None:
+    """Ensure a Blender 5.x compositor group still forwards its render image.
+
+    File Output is an independent compositor output. The temporary Position
+    branch must not remove or blank the ordinary Combined image used by the
+    render output, so add a temporary Group Input -> Group Output pass-through
+    only when the tree does not already forward an image to its output node.
+    """
+    group_outputs = [
+        node for node in tree.nodes
+        if getattr(node, "bl_idname", "") == "NodeGroupOutput"
+    ]
+
+    interface = getattr(tree, "interface", None)
+    if interface is None or not hasattr(interface, "new_socket"):
+        raise RuntimeError("Blender compositor group has no interface API for a temporary image output")
+
+    input_socket = _interface_socket(tree, "Image", "INPUT")
+    if input_socket is None:
+        input_socket = interface.new_socket(
+            name="Image", in_out="INPUT", socket_type="NodeSocketColor"
+        )
+        session["added_interface_sockets"].append(input_socket)
+
+    output_socket = _interface_socket(tree, "Image", "OUTPUT")
+    if output_socket is None:
+        output_socket = interface.new_socket(
+            name="Image", in_out="OUTPUT", socket_type="NodeSocketColor"
+        )
+        session["added_interface_sockets"].append(output_socket)
+
+    group_input = next(
+        (node for node in tree.nodes if getattr(node, "bl_idname", "") == "NodeGroupInput"),
+        None,
+    )
+    if group_input is None:
+        group_input = tree.nodes.new("NodeGroupInput")
+        session["added_nodes"].append(group_input)
+
+    if group_outputs:
+        group_outputs.sort(
+            key=lambda node: not bool(getattr(node, "is_active_output", False))
+        )
+        group_output = group_outputs[0]
+    else:
+        group_output = tree.nodes.new("NodeGroupOutput")
+        session["added_nodes"].append(group_output)
+        try:
+            group_output.is_active_output = True
         except Exception:
             pass
     try:
-        file_out.file_slots[0].path = prefix
+        target = group_output.inputs.get("Image")
+    except Exception:
+        target = None
+
+    source = group_input.outputs.get("Image")
+    if source is None or target is None:
+        raise RuntimeError("Could not create temporary compositor Image pass-through sockets")
+    if not any(getattr(link, "to_socket", None) == target for link in tree.links):
+        session["added_links"].append(tree.links.new(source, target))
+
+
+def _configure_exr_rgba_output(output_node) -> None:
+    """Configure a compositor File Output node for a high precision RGBA EXR."""
+    output_format = output_node.format
+    try:
+        output_format.media_type = "IMAGE"
+    except Exception:
+        pass
+    output_format.file_format = "OPEN_EXR"
+    output_format.color_depth = "32"
+    try:
+        output_format.color_mode = "RGBA"
     except Exception:
         pass
     try:
-        file_out.file_output_items[0].name = prefix
+        output_format.exr_codec = "ZIP"
+    except Exception:
+        pass
+    try:
+        output_node.save_as_render = False
     except Exception:
         pass
 
 
-def _capture_renderer_z_pass_exr(context, width: int, height: int, source_rgba: bytes | bytearray | None):
-    """Capture Blender's real renderer Z pass, not color, luma, ray-cast, or shader preview.
+def _find_final_image_source(tree):
+    """Find the image feeding the temporary compositor's final output.
 
-    This mirrors the 3ds Max BMI exporter model: use the renderer-produced per-pixel
-    Z buffer, mask it by the final visible sprite alpha, fill isolated missing
-    samples from nearby valid depths, then write floor(z * 8 + 1024).
+    In Blender 5.x the scene compositor is a node group with a Group Output.
+    Older compositor trees use a Composite output node. The returned socket is
+    only branched from; the user's normal compositor path is never rewired.
+    """
+    group_outputs = [
+        node for node in tree.nodes
+        if getattr(node, "bl_idname", "") == "NodeGroupOutput"
+    ]
+    group_outputs.sort(
+        key=lambda node: not bool(getattr(node, "is_active_output", False))
+    )
+
+    output_targets = []
+    for node in group_outputs:
+        image_socket = node.inputs.get("Image")
+        if image_socket is not None:
+            output_targets.append(image_socket)
+        else:
+            output_targets.extend(
+                socket for socket in node.inputs
+                if getattr(socket, "type", None) == "RGBA"
+                or getattr(socket, "bl_socket_idname", "") == "NodeSocketColor"
+            )
+
+    if not output_targets:
+        composite_nodes = [
+            node for node in tree.nodes
+            if getattr(node, "bl_idname", "") == "CompositorNodeComposite"
+        ]
+        for node in composite_nodes:
+            image_socket = node.inputs.get("Image")
+            if image_socket is not None:
+                output_targets.append(image_socket)
+
+    for target in output_targets:
+        link = next(
+            (item for item in tree.links if getattr(item, "to_socket", None) == target),
+            None,
+        )
+        if link is not None:
+            return link.from_socket
+    return None
+
+
+def _add_color_file_output(
+    tree, session: dict, tmpdir: str, prefix: str
+):
+    """Write the final composited image to a temporary RGBA OpenEXR.
+
+    Blender 5.x removed the Alpha Convert node's legacy ``mapping`` RNA
+    property. Keep the compositor graph version-independent by writing its
+    native premultiplied RGBA output directly. The exporter converts the
+    loaded EXR to straight RGB in its pixel-buffer readback path instead.
+    This side branch does not alter the scene's regular compositor output.
+    """
+    source_socket = _find_final_image_source(tree)
+    if source_socket is None:
+        raise RuntimeError(
+            "Could not locate the final compositor Image output for VID color capture"
+        )
+
+    color_output = tree.nodes.new(type="CompositorNodeOutputFile")
+    session["color_output_node"] = color_output
+    color_output.name = "Locoland VID Color Output"
+    color_output.label = "Locoland VID Color (Premultiplied RGBA EXR)"
+    color_socket = _configure_file_output_node(
+        color_output, tmpdir, prefix, slot_name="PremultipliedColor"
+    )
+    _configure_exr_rgba_output(color_output)
+
+    session["added_links"].append(tree.links.new(source_socket, color_socket))
+    return color_output
+
+
+def _camera_world_z_to_screen_scale(scene, camera, height: int) -> float:
+    """Return render pixels per world-Z unit for the active orthographic camera."""
+    from mathutils import Vector
+
+    if camera is None or getattr(camera.data, "type", None) != "ORTHO":
+        raise RuntimeError("Object with Z requires the Locoland orthographic camera")
+
+    frame = camera.data.view_frame(scene=scene)
+    frame_height = max(float(v.y) for v in frame) - min(float(v.y) for v in frame)
+    if not math.isfinite(frame_height) or frame_height <= 1.0e-8:
+        raise RuntimeError("Could not determine the orthographic camera frame height")
+
+    # Camera local +Y is the image-up direction. Its world-space Z component
+    # converts a world-height delta into a screen-vertical delta.
+    camera_up_world = camera.matrix_world.to_3x3() @ Vector((0.0, 1.0, 0.0))
+    world_z_projection = abs(float(camera_up_world.z))
+    if not math.isfinite(world_z_projection) or world_z_projection <= 1.0e-8:
+        raise RuntimeError("Camera orientation has no usable world-Z projection")
+    return world_z_projection * float(height) / frame_height
+
+
+def _position_exr_pixels_top_to_bottom(image, width: int, height: int) -> list[float]:
+    """Read clamped world-Z from the compositor-packed EXR blue channel."""
+    pixels = list(image.pixels[:])
+    expected = width * height * 4
+    if len(pixels) < expected:
+        raise RuntimeError(
+            f"Position pass EXR buffer is too short: got {len(pixels)}, expected {expected}"
+        )
+
+    out = [0.0] * (width * height)
+    for y in range(height):
+        source_y = height - 1 - y  # Blender Image pixels are bottom-to-top.
+        for x in range(width):
+            index = (source_y * width + x) * 4
+            out[y * width + x] = float(pixels[index + 2])
+    return out
+
+
+def begin_position_pass_capture(context) -> dict:
+    """Attach a temporary Position output to the upcoming color render.
+
+    The Position pass is written in the *same render* used for color. This avoids
+    CPU ray-casting and avoids a second render for each animation frame or view.
     """
     import bpy
 
     scene = context.scene
     view_layer = context.view_layer
-    objects = _iter_check_objects(context)
-    if not objects:
-        raise RuntimeError("No renderable objects found for renderer Z pass capture")
-    object_names = ", ".join(obj.name for obj in objects)
-    near, far = _camera_depth_range(context, objects)
+    if scene.camera is None:
+        raise RuntimeError("No active camera for VID-Z Position capture")
 
-    old_use_nodes = getattr(scene, "use_nodes", None)
-    old_compositing_node_group = getattr(scene, "compositing_node_group", None) if hasattr(scene, "compositing_node_group") else None
-    old_render_use_compositing = getattr(scene.render, "use_compositing", None)
-    old_use_pass_z = getattr(view_layer, "use_pass_z", None)
-    old_filepath = scene.render.filepath
-    old_film = scene.render.film_transparent
-    old_file_format = scene.render.image_settings.file_format
-    old_color_mode = scene.render.image_settings.color_mode
-    old_color_depth = scene.render.image_settings.color_depth
-    old_view_transform = getattr(scene.view_settings, "view_transform", None)
-    old_look = getattr(scene.view_settings, "look", None)
-    old_exposure = getattr(scene.view_settings, "exposure", None)
-    old_gamma = getattr(scene.view_settings, "gamma", None)
-
-    tmpdir = tempfile.mkdtemp(prefix="locoland_vid_zpass_")
-    prefix = "zpass_"
-    added_nodes = []
-    added_links = []
-    img = None
-    tree = None
-    temp_tree = None
+    tmpdir = tempfile.mkdtemp(prefix="locoland_vid_position_")
+    session = {
+        "scene": scene,
+        "view_layer": view_layer,
+        "tmpdir": tmpdir,
+        "prefix": "position_",
+        "color_prefix": "premultiplied_color_",
+        "cleaned": False,
+        "image": None,
+        "tree": None,
+        "temporary_tree": None,
+        "original_compositor_tree": None,
+        "old_use_nodes": None,
+        "render_layer_node": None,
+        "output_node": None,
+        "color_output_node": None,
+        "added_links": [],
+        "added_nodes": [],
+        "added_interface_sockets": [],
+        "old_pass_position": getattr(view_layer, "use_pass_position", None),
+        "old_alpha_threshold": getattr(view_layer, "pass_alpha_threshold", None),
+        "old_use_compositing": getattr(scene.render, "use_compositing", None),
+    }
 
     try:
+        view_layer.use_pass_position = True
+        # Position is written only for surfaces with opacity >= 0.5. More
+        # transparent surfaces are skipped until a sufficiently opaque surface
+        # is found; fully transparent surfaces therefore do not contribute Z.
+        view_layer.pass_alpha_threshold = 0.5
+        scene.render.use_compositing = True
         try:
-            view_layer.use_pass_z = True
+            view_layer.update()
         except Exception:
             pass
-        try:
-            if old_render_use_compositing is not None:
-                scene.render.use_compositing = True
-        except Exception:
-            pass
-        tree, temp_tree = _get_or_create_compositor_tree(bpy, scene)
 
-        nodes = tree.nodes
-        links = tree.links
-        rlayers = nodes.new(type="CompositorNodeRLayers")
-        added_nodes.append(rlayers)
-        file_out = nodes.new(type="CompositorNodeOutputFile")
-        added_nodes.append(file_out)
-        _set_file_output_path_compat(file_out, tmpdir, prefix)
-        file_out.format.file_format = "OPEN_EXR"
+        tree, temporary_tree, old_use_nodes, original_compositor_tree = _get_or_create_compositor_tree(bpy, scene)
+        session["tree"] = tree
+        session["temporary_tree"] = temporary_tree
+        session["original_compositor_tree"] = original_compositor_tree
+        session["old_use_nodes"] = old_use_nodes
+        if hasattr(tree, "interface"):
+            _ensure_group_image_passthrough(tree, session)
+
+        render_layer_node = tree.nodes.new(type="CompositorNodeRLayers")
+        session["render_layer_node"] = render_layer_node
         try:
-            file_out.format.color_mode = "BW"
+            render_layer_node.scene = scene
         except Exception:
+            pass
+        try:
+            render_layer_node.layer = view_layer.name
+        except Exception:
+            pass
+        try:
+            render_layer_node.update()
+        except Exception:
+            pass
+
+        # The compositor extracts world Position.Z, clamps it to max(Z, 0),
+        # and places that scalar in the blue channel of a normal RGBA EXR.
+        # This avoids multilayer-vector EXR readback ambiguity and makes the
+        # required depth transformation explicit in the compositor graph.
+        # Blender 5.0+ moved common vector/math nodes out of the compositor-
+        # specific namespace. These shared ShaderNode classes are valid inside
+        # CompositorNodeTree and replace the removed CompositorNodeSeparateXYZ
+        # and CompositorNodeMath identifiers.
+        separate_node = tree.nodes.new(type="ShaderNodeSeparateXYZ")
+        session["added_nodes"].append(separate_node)
+        separate_node.label = "World Position XYZ"
+        maximum_node = tree.nodes.new(type="ShaderNodeMath")
+        session["added_nodes"].append(maximum_node)
+        maximum_node.operation = "MAXIMUM"
+        maximum_node.inputs[1].default_value = 0.0
+        maximum_node.label = "max(Z, 0)"
+        # Combine Color remains a compositor-specific image node. It packs the
+        # scalar depth into the blue channel of an RGBA OpenEXR output.
+        combine_node = tree.nodes.new(type="CompositorNodeCombineColor")
+        session["added_nodes"].append(combine_node)
+        combine_node.mode = "RGB"
+        for input_name, value in (("Red", 0.0), ("Green", 0.0), ("Blue", 0.0)):
+            socket = combine_node.inputs.get(input_name)
+            if socket is not None:
+                socket.default_value = value
+        alpha_socket = combine_node.inputs.get("Alpha")
+        if alpha_socket is not None:
+            alpha_socket.default_value = 1.0
+
+        output_node = tree.nodes.new(type="CompositorNodeOutputFile")
+        session["output_node"] = output_node
+        output_node.name = "Locoland VID Position Output"
+        output_node.label = "Locoland VID Position Z (EXR)"
+        target_socket = _configure_file_output_node(
+            output_node, tmpdir, session["prefix"]
+        )
+        _configure_exr_rgba_output(output_node)
+
+        position_socket = render_layer_node.outputs.get("Position")
+        if position_socket is None:
+            available = ", ".join(socket.name for socket in render_layer_node.outputs)
+            raise RuntimeError(
+                "Render Layers node has no Position output after enabling the pass; "
+                f"available outputs: {available}"
+            )
+        z_socket = separate_node.outputs.get("Z")
+        blue_socket = combine_node.inputs.get("Blue")
+        combine_output = combine_node.outputs[0] if len(combine_node.outputs) else None
+        if z_socket is None or blue_socket is None or combine_output is None:
+            raise RuntimeError("Could not build the Position Z compositor channel graph")
+        vector_input = separate_node.inputs.get("Vector")
+        if vector_input is None:
+            vector_input = separate_node.inputs[0]
+        session["added_links"].append(
+            tree.links.new(position_socket, vector_input)
+        )
+        session["added_links"].append(
+            tree.links.new(z_socket, maximum_node.inputs[0])
+        )
+        session["added_links"].append(
+            tree.links.new(maximum_node.outputs[0], blue_socket)
+        )
+        session["added_links"].append(
+            tree.links.new(combine_output, target_socket)
+        )
+
+        # Exporter readback gets a dedicated RGBA image output. The source
+        # compositor output is not rewired; premultiplied RGB is converted to
+        # straight RGB in the EXR pixel-buffer reader.
+        _add_color_file_output(
+            tree, session, tmpdir, session["color_prefix"]
+        )
+
+        try:
+            context.view_layer.update()
+        except Exception:
+            pass
+        return session
+    except Exception:
+        cancel_position_pass_capture(session)
+        raise
+
+
+def _cleanup_position_pass_capture(session: dict) -> None:
+    """Restore all compositor and View Layer state owned by a Position session."""
+    if not session or session.get("cleaned"):
+        return
+    session["cleaned"] = True
+    import bpy
+
+    image = session.get("image")
+    if image is not None:
+        try:
+            bpy.data.images.remove(image)
+        except Exception:
+            pass
+
+    tree = session.get("tree")
+    if tree is not None:
+        for link in reversed(session.get("added_links", [])):
             try:
-                file_out.format.color_mode = "RGBA"
+                tree.links.remove(link)
             except Exception:
                 pass
-        try:
-            file_out.format.color_depth = "32"
-        except Exception:
-            pass
-        try:
-            file_out.format.exr_codec = "ZIP"
-        except Exception:
-            pass
-
-        z_socket = (rlayers.outputs.get("Depth") or rlayers.outputs.get("Z") or
-                    rlayers.outputs.get("Mist"))
-        if z_socket is None:
-            available = ", ".join(sock.name for sock in rlayers.outputs)
-            raise RuntimeError(f"Render Layers node has no Z/Depth output; available: {available}")
-        link = links.new(z_socket, file_out.inputs[0])
-        added_links.append(link)
-
-        # Store unclamped linear values.  View transform should not affect an EXR data pass,
-        # but forcing Standard prevents accidental display-transform conversion on some builds.
-        for attr, value in (("view_transform", "Standard"), ("look", "None")):
-            try:
-                setattr(scene.view_settings, attr, value)
-            except Exception:
-                pass
-        try:
-            scene.view_settings.exposure = 0.0
-            scene.view_settings.gamma = 1.0
-        except Exception:
-            pass
-        scene.render.film_transparent = True
-        context.view_layer.update()
-        _old_display_mode = begin_visual_render(context, "Z pass")
-        try:
-            render_with_ui_feedback(context, write_still=False, label="Z pass")
-        finally:
-            restore_render_display(context, _old_display_mode)
-
-        z_path = _find_z_output_file(tmpdir, prefix)
-        img = bpy.data.images.load(z_path, check_existing=False)
-        img_w, img_h = int(img.size[0]), int(img.size[1])
-        if img_w != width or img_h != height:
-            raise RuntimeError(f"Z pass EXR size changed from {width}x{height} to {img_w}x{img_h}")
-        depth_values = _image_pixels_top_to_bottom(img, width, height)
-
-        total = width * height
-        visible = bytearray(total)
-        valid_depths: list[float] = []
-        clip_end = float(getattr(scene.camera.data, "clip_end", 500.0) if scene.camera else 500.0)
-        # Eevee/Cycles Z pass background is usually clip_end or a very large value.
-        # Accept only source-visible pixels with finite positive depth inside a loose clip window.
-        for i, depth in enumerate(depth_values):
-            if not _source_alpha_visible(source_rgba, i):
-                continue
-            visible[i] = 1
-            if math.isfinite(depth) and depth > 0.0 and depth < max(clip_end * 1.01, 1.0):
-                valid_depths.append(float(depth))
-
-        if not any(visible):
-            raise RuntimeError("No source-visible pixels for renderer Z pass capture")
-        if not valid_depths:
-            raise RuntimeError("Renderer Z pass contained no valid visible depth samples")
-
-        avg_depth = sum(valid_depths) / max(1, len(valid_depths))
-        depths = [0.0] * total
-        invalid_visible_count = 0
-        for i, depth in enumerate(depth_values):
-            if not visible[i]:
-                continue
-            use_depth = float(depth)
-            if math.isfinite(use_depth) and use_depth > 0.0 and use_depth < max(clip_end * 1.01, 1.0):
-                depths[i] = use_depth
-            else:
-                invalid_visible_count += 1
-        nearest_fill_count, average_fill_count = _fill_missing_depths_nearest(width, height, visible, depths, avg_depth, max_radius=4)
-        z_words = bytearray(total * 2)
-        z_words[:] = (0).to_bytes(2, "little") * total
-        minzw = 65535
-        maxzw = 0
-        written_count = 0
-
-        for i, use_depth in enumerate(depths):
-            if not visible[i]:
-                continue
-            if not (math.isfinite(use_depth) and use_depth > 0.0):
-                use_depth = avg_depth
-                average_fill_count += 1
-            zw = _pack_zword_from_depth(use_depth)
-            _write_zword(z_words, i, zw)
-            minzw = min(minzw, zw)
-            maxzw = max(maxzw, zw)
-            written_count += 1
-
-        warnings: list[str] = []
-        if minzw == maxzw:
-            warnings.append("Renderer Z pass is flat over visible pixels; check camera/object depth or render engine Z pass.")
-        if nearest_fill_count:
-            warnings.append(f"Renderer Z edge cleanup filled {nearest_fill_count} visible edge pixel(s) from nearest valid depth.")
-        if average_fill_count:
-            warnings.append(f"Renderer Z pass filled {average_fill_count} visible pixel(s) with average depth, matching vid.bmi missing-Z fallback behavior.")
-
-        meta = {
-            "method": "renderer-zpass-exr-direct",
-            "near": near,
-            "far": far,
-            "min_z_word": minzw if written_count else 0,
-            "max_z_word": maxzw if written_count else 0,
-            "visible_count": int(sum(1 for v in visible if v)),
-            "valid_depth_count": len(valid_depths),
-            "written_count": written_count,
-            "nearest_fill_count": nearest_fill_count,
-            "average_fill_count": average_fill_count,
-            "invalid_visible_count": invalid_visible_count,
-            "object_names": object_names,
-            "zpass_file": os.path.basename(z_path),
-        }
-        return z_words, warnings, meta
-    finally:
-        if img is not None:
-            try:
-                bpy.data.images.remove(img)
-            except Exception:
-                pass
-        try:
-            if tree is not None:
-                for link in added_links:
-                    try:
-                        tree.links.remove(link)
-                    except Exception:
-                        pass
-                for node in added_nodes:
-                    try:
-                        tree.nodes.remove(node)
-                    except Exception:
-                        pass
-        except Exception:
-            pass
-        try:
-            if old_use_pass_z is not None:
-                view_layer.use_pass_z = old_use_pass_z
-        except Exception:
-            pass
-        try:
-            if old_use_nodes is not None and hasattr(scene, "use_nodes"):
-                scene.use_nodes = old_use_nodes
-        except Exception:
-            pass
-        try:
-            if old_render_use_compositing is not None:
-                scene.render.use_compositing = old_render_use_compositing
-        except Exception:
-            pass
-        try:
-            if hasattr(scene, "compositing_node_group"):
-                scene.compositing_node_group = old_compositing_node_group
-        except Exception:
-            pass
-        try:
-            if temp_tree is not None:
-                bpy.data.node_groups.remove(temp_tree)
-        except Exception:
-            pass
-        scene.render.filepath = old_filepath
-        scene.render.film_transparent = old_film
-        try:
-            scene.render.image_settings.file_format = old_file_format
-            scene.render.image_settings.color_mode = old_color_mode
-            scene.render.image_settings.color_depth = old_color_depth
-        except Exception:
-            pass
-        try:
-            if old_view_transform is not None:
-                scene.view_settings.view_transform = old_view_transform
-            if old_look is not None:
-                scene.view_settings.look = old_look
-            if old_exposure is not None:
-                scene.view_settings.exposure = old_exposure
-            if old_gamma is not None:
-                scene.view_settings.gamma = old_gamma
-        except Exception:
-            pass
-        try:
-            for p in glob.glob(os.path.join(tmpdir, "*")):
+        nodes_to_remove = list(session.get("added_nodes", []))
+        nodes_to_remove.extend((
+            session.get("output_node"),
+            session.get("color_output_node"),
+            session.get("render_layer_node"),
+        ))
+        for node in reversed(nodes_to_remove):
+            if node is not None:
                 try:
-                    os.remove(p)
-                except OSError:
+                    tree.nodes.remove(node)
+                except Exception:
                     pass
-            os.rmdir(tmpdir)
-        except OSError:
-            pass
-        context.view_layer.update()
+        interface = getattr(tree, "interface", None)
+        if interface is not None:
+            for item in reversed(session.get("added_interface_sockets", [])):
+                try:
+                    interface.remove(item)
+                except Exception:
+                    pass
 
-
-def _camera_ray_for_pixel(scene, cam, width: int, height: int, x: int, y: int):
-    """Return a world-space camera ray for one render pixel without viewport context."""
-    from mathutils import Vector
-    frame = cam.data.view_frame(scene=scene)
-    min_x = min(float(v.x) for v in frame)
-    max_x = max(float(v.x) for v in frame)
-    min_y = min(float(v.y) for v in frame)
-    max_y = max(float(v.y) for v in frame)
-    u = (float(x) + 0.5) / max(1.0, float(width))
-    v = 1.0 - ((float(y) + 0.5) / max(1.0, float(height)))
-    lx = min_x + (max_x - min_x) * u
-    ly = min_y + (max_y - min_y) * v
-    cam_mw = cam.matrix_world
-    if getattr(cam.data, "type", "ORTHO") == "ORTHO":
-        origin = cam_mw @ Vector((lx, ly, 0.0))
-        direction = (cam_mw.to_quaternion() @ Vector((0.0, 0.0, -1.0))).normalized()
-    else:
-        lz = float(frame[0].z) if frame else -1.0
-        target = cam_mw @ Vector((lx, ly, lz))
-        origin = cam_mw.translation.copy()
-        direction = (target - origin).normalized()
-    return origin, direction
-
-
-def _capture_z_words_raycast_depth(context, width: int, height: int, source_rgba: bytes | bytearray | None):
-    """Geometry-backed Max/BitmapIO-style Z capture.
-
-    ASM/vid.bmi audit: inline Object Z is not raw camera distance.  The original
-    code reconstructs the visible point, projects the same world X/Y at Z=0 to
-    the screen, and stores floor((ground_screen_y - pixel_screen_y) * 8 + 1024).
-    This matches object height from zero coordinate in current camera projection.
-    """
-    scene = context.scene
-    cam = scene.camera
-    if cam is None:
-        raise RuntimeError("No active camera for raycast Z capture")
-    if source_rgba is None or len(source_rgba) < width * height * 4:
-        raise RuntimeError("Raycast Z capture requires the final source RGBA visibility mask")
-    objects = _iter_check_objects(context)
-    if not objects:
-        raise RuntimeError("No renderable objects found for raycast Z capture")
-    object_names = ", ".join(obj.name for obj in objects)
-    near, far = _camera_depth_range(context, objects)
-    depsgraph = context.evaluated_depsgraph_get()
-    clip_end = float(getattr(cam.data, "clip_end", 500.0))
-    ground_z = 0.0
-    from mathutils import Vector
-    from bpy_extras.object_utils import world_to_camera_view
-    total = width * height
-    depths = [0.0] * total
-    visible = bytearray(total)
-    valid_depths: list[float] = []
-    miss_count = 0
-
-    for i in range(total):
-        if not _source_alpha_visible(source_rgba, i):
-            continue
-        visible[i] = 1
-        x = i % width
-        y = i // width
-        origin, direction = _camera_ray_for_pixel(scene, cam, width, height, x, y)
+    view_layer = session.get("view_layer")
+    scene = session.get("scene")
+    if view_layer is not None:
         try:
-            hit, loc, _normal, _face, _obj, _matrix = scene.ray_cast(depsgraph, origin, direction, distance=max(1.0, clip_end * 2.0))
-        except TypeError:
-            # Older Blender signatures omit the depsgraph argument.
-            hit, loc, _normal, _face, _obj, _matrix = scene.ray_cast(origin, direction, distance=max(1.0, clip_end * 2.0))
-        if not hit:
-            miss_count += 1
-            continue
-        hit_ndc = world_to_camera_view(scene, cam, loc)
-        hit_y = (1.0 - float(hit_ndc.y)) * float(height)
-        ground_loc = Vector((float(loc.x), float(loc.y), float(ground_z)))
-        ground_ndc = world_to_camera_view(scene, cam, ground_loc)
-        ground_y = (1.0 - float(ground_ndc.y)) * float(height)
-        depth = max(0.0, float(ground_y) - float(hit_y))
-        if math.isfinite(depth):
-            depths[i] = depth
-            valid_depths.append(depth)
-        else:
-            miss_count += 1
+            old = session.get("old_pass_position")
+            if old is not None:
+                view_layer.use_pass_position = old
+            old = session.get("old_alpha_threshold")
+            if old is not None:
+                view_layer.pass_alpha_threshold = old
+        except Exception:
+            pass
+    if scene is not None:
+        try:
+            old = session.get("old_use_compositing")
+            if old is not None:
+                scene.render.use_compositing = old
+        except Exception:
+            pass
+        try:
+            old = session.get("old_use_nodes")
+            if old is not None and hasattr(scene, "use_nodes"):
+                scene.use_nodes = old
+        except Exception:
+            pass
+        temporary_tree = session.get("temporary_tree")
+        if temporary_tree is not None:
+            # Restore the exact original compositor before releasing our copy.
+            # This also restores None when the scene had no compositor at all.
+            try:
+                if hasattr(scene, "compositing_node_group"):
+                    scene.compositing_node_group = session.get("original_compositor_tree")
+            except Exception:
+                pass
+            try:
+                bpy.data.node_groups.remove(temporary_tree, do_unlink=True)
+            except TypeError:
+                try:
+                    bpy.data.node_groups.remove(temporary_tree)
+                except Exception:
+                    pass
+            except Exception:
+                pass
 
-    if not any(visible):
-        raise RuntimeError("No source-visible pixels for raycast Z capture")
-    if not valid_depths:
-        raise RuntimeError("Raycast Z capture had no valid visible hit samples")
-
-    avg_depth = sum(valid_depths) / max(1, len(valid_depths))
-    nearest_fill_count, average_fill_count = _fill_missing_depths_nearest(width, height, visible, depths, avg_depth, max_radius=4)
-    z_words = bytearray(total * 2)
-    minzw = 65535
-    maxzw = 0
-    written_count = 0
-    for i in range(total):
-        if not visible[i]:
-            continue
-        depth = depths[i]
-        if not (math.isfinite(depth) and depth > 0.0):
-            depth = avg_depth
-            average_fill_count += 1
-        zw = _pack_zword_from_depth(depth)
-        _write_zword(z_words, i, zw)
-        minzw = min(minzw, zw)
-        maxzw = max(maxzw, zw)
-        written_count += 1
-
-    warnings = ["Used ASM/Max BitmapIO ground-plane projected Z: screenY(worldXY@Z=0) - screenY(hit), not camera distance."]
-    if nearest_fill_count:
-        warnings.append(f"Raycast Z edge cleanup filled {nearest_fill_count} visible edge pixel(s) from nearest valid depth.")
-    if average_fill_count:
-        warnings.append(f"Raycast Z filled {average_fill_count} visible pixel(s) with average depth after ray miss/invalid depth.")
-    if minzw == maxzw:
-        warnings.append("Raycast Z capture is flat over visible pixels; check camera/object depth.")
-    meta = {
-        "method": "scene-raycast-ground-plane-zheight",
-        "ground_z": ground_z,
-        "near": near,
-        "far": far,
-        "min_z_word": minzw if written_count else 0,
-        "max_z_word": maxzw if written_count else 0,
-        "visible_count": int(sum(1 for v in visible if v)),
-        "valid_depth_count": len(valid_depths),
-        "written_count": written_count,
-        "nearest_fill_count": nearest_fill_count,
-        "average_fill_count": average_fill_count,
-        "ray_miss_count": miss_count,
-        "object_names": object_names,
-    }
-    return z_words, warnings, meta
+    shutil.rmtree(session.get("tmpdir", ""), ignore_errors=True)
+    try:
+        if view_layer is not None:
+            view_layer.update()
+    except Exception:
+        pass
 
 
-def capture_z_words_for_current_view(context, vid_output_path: str, index: int, source_rgba: bytes | bytearray | None = None) -> ZCaptureResult:
-    """Capture AS1 inline Z words for the current camera view.
+def cancel_position_pass_capture(session: dict) -> None:
+    """Release an unused or cancelled Position pass session."""
+    _cleanup_position_pass_capture(session)
 
-    the exporter uses the Max BitmapIO principle recovered from vid.bmi: visible
-    geometry is reconstructed/raycasted, projected to the Z=0 ground plane, and
-    stored as floor((ground_screen_y - pixel_screen_y) * 8 + 1024).
-    No luminance/color relief is used.
-    """
+
+def finish_position_pass_capture(
+    context,
+    session: dict,
+    source_rgba: bytes | bytearray | None,
+) -> ZCaptureResult:
+    """Read the Position EXR produced alongside color and convert it to VID words."""
+    import bpy
+
     scene = context.scene
     width, height = _expected_render_size(scene)
+    if source_rgba is None or len(source_rgba) < width * height * 4:
+        cancel_position_pass_capture(session)
+        raise RuntimeError("VID-Z Position capture requires the source RGBA visibility mask")
 
-    warnings: list[str] = []
     try:
-        z_words, rwarnings, meta = _capture_z_words_raycast_depth(context, width, height, source_rgba)
-        warnings.extend(rwarnings)
-    except Exception as ray_exc:
-        warnings.append(f"Ground-plane raycast Z capture failed: {ray_exc}")
-        try:
-            z_words, rwarnings, meta = _capture_renderer_z_pass_exr(context, width, height, source_rgba)
-            warnings.extend(rwarnings)
-            warnings.append("Fallback renderer EXR Z is camera-distance based and is not the preferred Max BitmapIO ground-plane path.")
-        except Exception as exc:
+        exr_path = _find_position_output_file(session["tmpdir"], session["prefix"])
+        image = bpy.data.images.load(exr_path, check_existing=False)
+        session["image"] = image
+        image_width, image_height = int(image.size[0]), int(image.size[1])
+        if (image_width, image_height) != (width, height):
             raise RuntimeError(
-                "VID-Z capture failed; refusing to write an invalid depth stream. "
-                f"ground_plane_raycast_error={ray_exc}; renderer_zpass_error={exc}"
-            ) from exc
+                f"Position pass size mismatch: got {image_width}x{image_height}, "
+                f"expected {width}x{height}"
+            )
+        world_z_values = _position_exr_pixels_top_to_bottom(image, width, height)
 
-    minzw = int(meta.get("min_z_word", 0))
-    maxzw = int(meta.get("max_z_word", 0))
-    near = float(meta.get("near", 0.0))
-    far = float(meta.get("far", 0.0))
-    method = str(meta.get("method", "unknown"))
+        visible = bytearray(width * height)
+        for index in range(width * height):
+            if _source_alpha_visible(source_rgba, index):
+                visible[index] = 1
+        if not any(visible):
+            raise RuntimeError("The rendered sprite has no visible pixels for VID-Z capture")
 
-    # Diagnostics stay in memory; the export directory receives only the VID.
-    return ZCaptureResult(width, height, z_words, warnings, near, far, minzw, maxzw, method)
+        camera = scene.camera
+        if camera is None:
+            raise RuntimeError("No active camera after Position pass render")
+        pixels_per_world_z = _camera_world_z_to_screen_scale(scene, camera, height)
+        depths = [0.0] * (width * height)
+        valid_depths = []
+        invalid_visible_count = 0
+        for index, world_z in enumerate(world_z_values):
+            if not visible[index]:
+                continue
+            if not math.isfinite(world_z):
+                invalid_visible_count += 1
+                continue
+            # The VID ground plane is world Z = 0. Negative heights clamp to it.
+            world_height = max(float(world_z), 0.0)
+            projected_height = world_height * pixels_per_world_z
+            depths[index] = projected_height
+            valid_depths.append(projected_height)
+
+        if not valid_depths:
+            raise RuntimeError("Position pass contained no finite world-Z samples on visible pixels")
+
+        average_depth = sum(valid_depths) / len(valid_depths)
+        nearest_count, fallback_count = _fill_missing_depths_nearest(
+            width, height, visible, depths, average_depth, max_radius=4
+        )
+
+        z_words = bytearray(width * height * 2)
+        min_word = 65535
+        max_word = 0
+        written = 0
+        for index, is_visible in enumerate(visible):
+            if not is_visible:
+                continue
+            value = depths[index]
+            if not math.isfinite(value) or value < 0.0:
+                value = average_depth
+            word = _pack_zword_from_depth(value)
+            z_words[index * 2] = word & 0xFF
+            z_words[index * 2 + 1] = (word >> 8) & 0xFF
+            min_word = min(min_word, word)
+            max_word = max(max_word, word)
+            written += 1
+
+        warnings = []
+        if nearest_count:
+            warnings.append(
+                f"Position pass edge cleanup filled {nearest_count} visible pixel(s) from neighbouring samples."
+            )
+        if fallback_count:
+            warnings.append(
+                f"Position pass filled {fallback_count} visible pixel(s) with average projected height."
+            )
+        if invalid_visible_count:
+            warnings.append(
+                f"Position pass contained {invalid_visible_count} non-finite visible sample(s); edge cleanup was applied."
+            )
+        if min_word == max_word:
+            warnings.append("VID-Z Position data is flat over visible pixels; check object world Z coordinates.")
+
+        return ZCaptureResult(
+            width=width,
+            height=height,
+            z_words=z_words,
+            warnings=warnings,
+            near=float(getattr(camera.data, "clip_start", 0.0)),
+            far=float(getattr(camera.data, "clip_end", 0.0)),
+            min_z_word=min_word if written else 0,
+            max_z_word=max_word if written else 0,
+            method="cycles-world-position-pass",
+        )
+    finally:
+        _cleanup_position_pass_capture(session)
+
+
+def capture_z_words_for_current_view(
+    context,
+    vid_output_path: str,
+    index: int,
+    source_rgba: bytes | bytearray | None = None,
+) -> ZCaptureResult:
+    """Compatibility helper: render only the Position data pass when called alone.
+
+    Export operators use begin/finish_position_pass_capture around the color
+    render, so they do not pay for this fallback render.
+    """
+    session = begin_position_pass_capture(context)
+    old_display = None
+    try:
+        old_display = begin_visual_render(context, "VID-Z Position pass")
+        render_with_ui_feedback(context, write_still=False, label="VID-Z Position pass")
+        return finish_position_pass_capture(context, session, source_rgba)
+    except Exception:
+        cancel_position_pass_capture(session)
+        raise
+    finally:
+        if old_display is not None:
+            restore_render_display(context, old_display)

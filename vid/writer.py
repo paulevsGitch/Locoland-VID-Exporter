@@ -144,7 +144,7 @@ def _head_type(profile: str) -> int:
     raise ValueError(f"Unsupported Locoland export profile: {profile}")
 
 
-def write_as1_vid(path: str, settings,
+def write_locoland_vid(path: str, settings,
                   rgba_frames: Iterable[bytes | bytearray | Iterable[tuple[int, int, int, int]]],
                   width: int, height: int,
                   zword_frames: Iterable[bytes | bytearray] | None = None) -> VidBuildResult:

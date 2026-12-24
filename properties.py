@@ -14,7 +14,7 @@ def register_fps_sync():
     if _FPS_SYNC_HANDLER is None:
         @persistent
         def _handler(scene, _depsgraph):
-            settings = getattr(scene, "as1_vid_export", None)
+            settings = getattr(scene, "locoland_vid_export", None)
             if settings is None:
                 return
             try:
@@ -155,7 +155,7 @@ def register_props():
         ("CUSTOM", "Custom", "Use Width/Height fields", 8),
     )
 
-    class AS1VIDExportSettings(bpy.types.PropertyGroup):
+    class LocolandVIDExportSettings(bpy.types.PropertyGroup):
         export_mode: EnumProperty(name="Export Preset", items=enum_items_export_modes(), default="UNIT_MONSTER_VIDZ", description="Choose one of the two supported Locoland VID sprite formats.")
         pixel_format: EnumProperty(
             name="Pixel Format",
@@ -210,16 +210,16 @@ def register_props():
         # One Sun light. Position and aim are local to LocolandCameraPivot.
         # The Shadows checkbox maps directly to the Sun datablock's use_shadow.
         lighting_direct_location: FloatVectorProperty(
-            name="Position", size=3, default=(-1.35, -4.95, 8.10), subtype="XYZ",
+            name="Position", size=3, default=(-0.49, -0.35, 0.80), subtype="XYZ",
             description="Sun position in camera-pivot local coordinates",
         )
         lighting_direct_target: FloatVectorProperty(
-            name="Aim At", size=3, default=(0.0, -0.18, 0.66), subtype="XYZ",
+            name="Aim At", size=3, default=(0.0, 0.0, 0.0), subtype="XYZ",
             description="Point the Sun aims at in camera-pivot local coordinates",
         )
         lighting_direct_energy: FloatProperty(
-            name="Light Intensity", default=3.10, min=0.0, max=20.0,
-            soft_min=0.0, soft_max=4.0,
+            name="Strength", default=5.0, min=0.0, max=20.0,
+            soft_min=0.0, soft_max=8.0,
             description="Energy of the single Locoland Sun light",
         )
         lighting_direct_angle: FloatProperty(
@@ -252,13 +252,49 @@ def register_props():
         export_progress_total: IntProperty(name="Progress Total", default=0, min=0)
         export_progress_percent: IntProperty(name="Progress", default=0, min=0, max=100)
 
-    bpy.utils.register_class(AS1VIDExportSettings)
-    bpy.types.Scene.as1_vid_export = PointerProperty(type=AS1VIDExportSettings)
-    return AS1VIDExportSettings
+    bpy.utils.register_class(LocolandVIDExportSettings)
+    bpy.types.Scene.locoland_vid_export = PointerProperty(type=LocolandVIDExportSettings)
+
+    # Migrate the former Scene pointer-property key once. This keeps scene files
+    # created by older AS1-named builds usable without retaining the old API.
+    legacy_pointer_key = "as1_vid_export"
+    for scene in getattr(bpy.data, "scenes", []):
+        try:
+            legacy = scene.get(legacy_pointer_key)
+            if not legacy:
+                continue
+            current = scene.locoland_vid_export
+            for key in legacy.keys():
+                if hasattr(current, key):
+                    value = legacy[key]
+                    try:
+                        setattr(current, key, tuple(value) if hasattr(value, "to_list") else value)
+                    except Exception:
+                        try:
+                            setattr(current, key, value[:])
+                        except Exception:
+                            pass
+            # Promote untouched pre-Locoland defaults to the current developer
+            # defaults, while preserving any user-customized values.
+            old_location = tuple(float(v) for v in getattr(current, "lighting_direct_location", ()))
+            old_target = tuple(float(v) for v in getattr(current, "lighting_direct_target", ()))
+            if len(old_location) == 3 and all(abs(a - b) < 1.0e-5 for a, b in zip(old_location, (-1.35, -4.95, 8.10))):
+                current.lighting_direct_location = (-0.49, -0.35, 0.80)
+            if len(old_target) == 3 and all(abs(a - b) < 1.0e-5 for a, b in zip(old_target, (0.0, -0.18, 0.66))):
+                current.lighting_direct_target = (0.0, 0.0, 0.0)
+            if abs(float(getattr(current, "lighting_direct_energy", 5.0)) - 3.10) < 1.0e-5:
+                current.lighting_direct_energy = 5.0
+            try:
+                del scene[legacy_pointer_key]
+            except Exception:
+                pass
+        except Exception:
+            pass
+    return LocolandVIDExportSettings
 
 
 def unregister_props(cls):
     import bpy
-    if hasattr(bpy.types.Scene, "as1_vid_export"):
-        del bpy.types.Scene.as1_vid_export
+    if hasattr(bpy.types.Scene, "locoland_vid_export"):
+        del bpy.types.Scene.locoland_vid_export
     bpy.utils.unregister_class(cls)

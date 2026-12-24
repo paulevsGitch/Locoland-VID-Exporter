@@ -57,7 +57,15 @@ def _byte_from_linear_srgb(value: float) -> int:
     return max(0, min(255, int(round(_linear_to_srgb01(value) * 255.0))))
 
 
-def _image_to_rgba_bytes(img, width: int | None = None, height: int | None = None, *, assume_linear: bool = True, unpremultiply: bool = True) -> tuple[int, int, bytearray]:
+def _image_to_rgba_bytes(
+    img,
+    width: int | None = None,
+    height: int | None = None,
+    *,
+    assume_linear: bool = True,
+    unpremultiply: bool = True,
+    force_unpremultiply: bool = False,
+) -> tuple[int, int, bytearray]:
     """Convert a Blender image float buffer to top-to-bottom 8-bit RGBA bytes.
 
     Color capture uses this on floating-point EXR data rather than reading a temporary PNG.  RGB is treated as scene-linear and converted
@@ -94,9 +102,14 @@ def _image_to_rgba_bytes(img, width: int | None = None, height: int | None = Non
             b = float(pixels[si + 2])
             a = _clamp01(float(pixels[si + 3]))
             if unpremultiply and 0.0001 < a < 0.9999:
-                # Only unpremultiply when the buffer looks premultiplied.  If a
-                # straight-alpha renderer returns RGB greater than A, keep it as-is.
-                if r <= a + 1e-5 and g <= a + 1e-5 and b <= a + 1e-5:
+                # EXR outputs written directly from a Blender compositor branch
+                # are known to be premultiplied, so that path can request a
+                # deterministic conversion. Other capture backends retain the
+                # conservative heuristic for buffers that may already be straight.
+                looks_premultiplied = (
+                    r <= a + 1e-5 and g <= a + 1e-5 and b <= a + 1e-5
+                )
+                if force_unpremultiply or looks_premultiplied:
                     inv = 1.0 / a
                     r *= inv
                     g *= inv
@@ -112,7 +125,9 @@ def _image_to_rgba_bytes(img, width: int | None = None, height: int | None = Non
             out[di + 3] = _byte_from_display01(a)
     return width, height, out
 
-def _render_result_rgba(context) -> tuple[int, int, bytearray]:
+def _render_result_rgba(
+    context, *, unpremultiply: bool = True
+) -> tuple[int, int, bytearray]:
     import bpy
 
     scene = context.scene
@@ -123,35 +138,47 @@ def _render_result_rgba(context) -> tuple[int, int, bytearray]:
 
     # Blender exposes Render Result as float data.  Treat it as a high-precision
     # Max-like bitmap buffer, not as an already written PNG.
-    return _image_to_rgba_bytes(img, width, height, assume_linear=True, unpremultiply=True)
+    return _image_to_rgba_bytes(
+        img, width, height, assume_linear=True, unpremultiply=unpremultiply
+    )
 
 
-def _find_color_exr(tmpdir: str) -> str:
-    """Find the OpenEXR written by Blender for one still render."""
+def _find_color_exr(tmpdir: str, prefix: str = "color") -> str:
+    """Find an OpenEXR written by Blender or the temporary compositor."""
     candidates = [
-        path for path in glob.glob(os.path.join(tmpdir, "color*.exr"))
+        path for path in glob.glob(os.path.join(tmpdir, prefix + "*.exr"))
         if os.path.isfile(path) and os.path.getsize(path) > 0
     ]
     if not candidates:
-        raise RuntimeError("Blender finished the color render but did not write the temporary OpenEXR buffer")
+        raise RuntimeError(
+            f"Render finished but did not write the temporary OpenEXR buffer ({prefix})"
+        )
     candidates.sort(key=lambda path: (os.path.getmtime(path), os.path.getsize(path)), reverse=True)
     return candidates[0]
 
 
-def _wait_for_color_exr(tmpdir: str, timeout: float = 10.0) -> str:
-    """Wait briefly for Blender to flush the temporary render file."""
+def _wait_for_color_exr(
+    tmpdir: str, timeout: float = 10.0, prefix: str = "color"
+) -> str:
+    """Wait briefly for Blender or the compositor to flush a render file."""
     deadline = time.monotonic() + max(0.1, float(timeout))
     last_error = None
     while time.monotonic() < deadline:
         try:
-            return _find_color_exr(tmpdir)
+            return _find_color_exr(tmpdir, prefix=prefix)
         except RuntimeError as exc:
             last_error = exc
             time.sleep(0.05)
     raise last_error or RuntimeError("Temporary color OpenEXR was not created")
 
 
-def _render_to_buffer_rgba(context) -> tuple[int, int, bytearray]:
+def _render_to_buffer_rgba(
+    context,
+    *,
+    unpremultiply: bool = True,
+    external_exr_dir: str | None = None,
+    external_exr_prefix: str | None = None,
+) -> tuple[int, int, bytearray]:
     """Render to a temporary 32-bit OpenEXR and read its float RGBA buffer.
 
     Blender 5.x may expose an empty ``Render Result`` image datablock even after
@@ -198,7 +225,17 @@ def _render_to_buffer_rgba(context) -> tuple[int, int, bytearray]:
             expected_path=os.path.join(tmpdir, "color"),
         )
 
-        exr_path = _wait_for_color_exr(tmpdir)
+        is_compositor_exr = bool(external_exr_dir and external_exr_prefix)
+        if is_compositor_exr:
+            # VID-Z capture creates a separate compositor File Output branch.
+            # The EXR contains Blender's native premultiplied RGBA values;
+            # convert them to straight RGB during readback (not in the compositor).
+            exr_path = _wait_for_color_exr(
+                external_exr_dir, prefix=external_exr_prefix
+            )
+            unpremultiply = True
+        else:
+            exr_path = _wait_for_color_exr(tmpdir)
         loaded_image = bpy.data.images.load(exr_path, check_existing=False)
         image_width = int(loaded_image.size[0])
         image_height = int(loaded_image.size[1])
@@ -213,7 +250,8 @@ def _render_to_buffer_rgba(context) -> tuple[int, int, bytearray]:
             width,
             height,
             assume_linear=True,
-            unpremultiply=True,
+            unpremultiply=unpremultiply,
+            force_unpremultiply=bool(external_exr_dir and external_exr_prefix),
         )
     finally:
         if loaded_image is not None:
@@ -246,16 +284,41 @@ def _render_to_buffer_rgba(context) -> tuple[int, int, bytearray]:
         except OSError:
             pass
 
-def _render_once_rgba(context, do_render: bool) -> tuple[int, int, bytearray]:
+def _render_once_rgba(
+    context,
+    do_render: bool,
+    *,
+    unpremultiply: bool = True,
+    external_exr_dir: str | None = None,
+    external_exr_prefix: str | None = None,
+) -> tuple[int, int, bytearray]:
     """Render through the active Blender engine or read an existing Render Result."""
     if do_render:
-        return _render_to_buffer_rgba(context)
-    return _render_result_rgba(context)
+        return _render_to_buffer_rgba(
+            context,
+            unpremultiply=unpremultiply,
+            external_exr_dir=external_exr_dir,
+            external_exr_prefix=external_exr_prefix,
+        )
+    return _render_result_rgba(context, unpremultiply=unpremultiply)
 
 
-def render_current_rgba(context, do_render: bool = True) -> tuple[int, int, bytearray]:
-    """Return top-to-bottom RGBA bytes using a temporary EXR for fresh renders."""
-    return _render_once_rgba(context, do_render)
+def render_current_rgba(
+    context,
+    do_render: bool = True,
+    *,
+    unpremultiply: bool = True,
+    external_exr_dir: str | None = None,
+    external_exr_prefix: str | None = None,
+) -> tuple[int, int, bytearray]:
+    """Return RGBA bytes, optionally reading a compositor premultiplied EXR."""
+    return _render_once_rgba(
+        context,
+        do_render,
+        unpremultiply=unpremultiply,
+        external_exr_dir=external_exr_dir,
+        external_exr_prefix=external_exr_prefix,
+    )
 
 
 # -----------------------------------------------------------------------------
@@ -263,7 +326,14 @@ def render_current_rgba(context, do_render: bool = True) -> tuple[int, int, byte
 # This lets Blender dispatch Escape events while the renderer is active.
 # -----------------------------------------------------------------------------
 
-def begin_render_capture_async(context, label: str = "animation frame") -> dict:
+def begin_render_capture_async(
+    context,
+    label: str = "animation frame",
+    *,
+    unpremultiply: bool = True,
+    external_exr_dir: str | None = None,
+    external_exr_prefix: str | None = None,
+) -> dict:
     """Start one EXR-backed render without blocking Blender's event loop.
 
     The returned session owns temporary render settings, handlers, and its
@@ -293,6 +363,9 @@ def begin_render_capture_async(context, label: str = "animation frame") -> dict:
         "old_exr_codec": getattr(image_settings, "exr_codec", None),
         "old_use_file_extension": getattr(render, "use_file_extension", None),
         "old_display_mode": None,
+        "unpremultiply": bool(unpremultiply),
+        "external_exr_dir": external_exr_dir,
+        "external_exr_prefix": external_exr_prefix,
     }
 
     def _on_init(_scene, *args):
@@ -419,7 +492,15 @@ def finish_render_capture_async(context, session: dict) -> tuple[int, int, bytea
 
     width, height = _expected_render_size(context.scene)
     try:
-        exr_path = _wait_for_color_exr(session["tmpdir"], timeout=10.0)
+        external_dir = session.get("external_exr_dir")
+        external_prefix = session.get("external_exr_prefix")
+        is_compositor_exr = bool(external_dir and external_prefix)
+        if is_compositor_exr:
+            exr_path = _wait_for_color_exr(
+                external_dir, timeout=10.0, prefix=external_prefix
+            )
+        else:
+            exr_path = _wait_for_color_exr(session["tmpdir"], timeout=10.0)
         image = bpy.data.images.load(exr_path, check_existing=False)
         session["loaded_image"] = image
         image_width = int(image.size[0])
@@ -430,7 +511,15 @@ def finish_render_capture_async(context, session: dict) -> tuple[int, int, bytea
                 f"got {image_width}x{image_height}, expected {width}x{height}"
             )
         return _image_to_rgba_bytes(
-            image, width, height, assume_linear=True, unpremultiply=True
+            image,
+            width,
+            height,
+            assume_linear=True,
+            unpremultiply=(
+                True if is_compositor_exr
+                else bool(session.get("unpremultiply", True))
+            ),
+            force_unpremultiply=is_compositor_exr,
         )
     finally:
         _cleanup_async_render_session(context, session)

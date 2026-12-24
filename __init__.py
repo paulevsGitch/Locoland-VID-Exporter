@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 bl_info = {
     "name": "Locoland VID Exporter",
-    "author": "paulevs, Romalu86 (original author)",
-    "version": (1, 1, 7),
+    "author": "Romalu86",
+    "version": (1, 1, 0),
     "blender": (5, 3, 0),
     "location": "View3D > Sidebar > Locoland VID",
     "description": "Export indexed and transparent sprites to the Locoland VID resource format.",

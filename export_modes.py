@@ -20,7 +20,7 @@ class ExportModeDef:
     mesh: str
     writer_mode: str
     zbuffer: bool
-    as1_type_hint: str
+    format_flags: str
 
 
 EXPORT_MODES: tuple[ExportModeDef, ...] = (
@@ -31,7 +31,7 @@ EXPORT_MODES: tuple[ExportModeDef, ...] = (
         mesh="REAL",
         writer_mode="OBJECT_PSEUDO3D",
         zbuffer=True,
-        as1_type_hint="0x001D",
+        format_flags="0x001D",
     ),
     ExportModeDef(
         key="PROJECTILE_FX_ALPHA",
@@ -40,7 +40,7 @@ EXPORT_MODES: tuple[ExportModeDef, ...] = (
         mesh="VERT_PLANE",
         writer_mode="SAFE_SPRITE_BASELINE",
         zbuffer=False,
-        as1_type_hint="0x001B",
+        format_flags="0x001B",
     ),
 )
 
@@ -63,7 +63,7 @@ def canonical_export_mode_key(key: str) -> str:
 def enum_items_export_modes():
     """Return Blender enum items for the two supported Locoland profiles."""
     return [
-        (mode.key, mode.label, f"Locoland VID {mode.as1_type_hint}", index)
+        (mode.key, mode.label, f"Locoland VID {mode.format_flags}", index)
         for index, mode in enumerate(EXPORT_MODES)
     ]
 

@@ -1,0 +1,28 @@
+# Changelog
+
+All notable changes to Locoland VID Exporter are documented here. The version in `__init__.py` is the single source of truth for build archives, Git tags, and GitHub release titles.
+
+## 1.1.0
+
+- Added **Setup Scene** as the first action in the add-on. It creates the standard camera and lighting rig, switches the active 3D View to Camera View when possible, and applies the required Cycles, sampling, denoising, Film, color-management, filter-size, and World settings.
+- Made scene setup state depend on the presence of the `Locoland Export Rig` collection: the rest of the interface stays disabled before setup, the setup action becomes disabled after setup, and removing the rig allows setup again.
+- Replaced active `AS1` identifiers and output names with `Locoland` naming.
+- Updated the default Sun to white with Strength `5` and direction `(-0.49, -0.35, 0.80)`, and renamed the intensity control to **Strength**.
+- Added **Reset Sun** and **Reset Camera** actions to restore their default settings.
+- Replaced the legacy Z-buffer capture path with a Cycles Position pass routed through the compositor. The world-space Z value is clamped with `max(z, 0)` and converted to the VID depth representation, avoiding a separate depth render and supporting transparent surfaces through the alpha-threshold pass setting.
+- Added release automation: build and release scripts read the add-on version directly from `__init__.py`, and the VS Code **Release** task builds the ZIP before creating and publishing the matching Git tag and GitHub Release.
+
+## 1.0.0
+
+- Adapted the original AS1 VID exporter specifically for Locoland and Blender 5.3+, with English UI labels and Locoland-specific export presets and defaults.
+- Consolidated the main render actions for the current frame, 8, 16, and 32 directions, and animation, with a shared progress indicator.
+- Kept the two Locoland sprite layouts: **Object with Z** and **Transparent Object**. Removed unrelated legacy presets, VID validation UI, model import, debug/status panels, obsolete render-backend controls, Color Readback, Anti Aliasing, and Eevee sample overrides.
+- Restricted VID output to the records used by Locoland (`HEAD`, `PAL `, and `DATA`) and the supported palette-indexed sprite layouts; removed unrelated legacy encoding branches and auxiliary format fields.
+- Reworked palette generation to use pixels from all exported frames, preserve up to 255 visible colors exactly, reserve transparent index zero, and use weighted color quantization for larger palettes.
+- Added the Locoland camera defaults, camera application controls, and bidirectional synchronization between VID Frame Speed (milliseconds) and Blender's frame rate. Output paths without an extension automatically receive `.vid`.
+- Simplified the UI into one compact panel, removed obsolete lighting modes and multi-light presets, and retained a single configurable Sun light with Strength, Angle, Shadows, and an Update Light action.
+- Removed Append/Merge and AutoScale functionality together with their implementation code.
+- Fixed material restoration during Object with Z export and moved intermediate render/export files into temporary locations with cleanup, leaving only the final VID at the selected output path.
+- Reworked color capture around a temporary 32-bit OpenEXR buffer to avoid empty Render Result pixel arrays in Blender 5.x.
+- Changed Animation export to render Blender's timeline from `frame_start` through `frame_end` using the current camera view, without direction rotation or animation slots; added Escape cancellation and progress reset after completion.
+- Added a native camera reference-image control with file loading, full opacity, and scale driven by image height relative to render height. The reference image remains viewport-only and is not included in the final render.

@@ -308,7 +308,7 @@ def nearest_palette_index(r: int, g: int, b: int, a: int | None = None,
 def quantize_rgba(width: int, height: int, rgba: list[tuple[int, int, int, int]] | bytes | bytearray,
                   alpha_palette: bool = False, alpha_threshold: int = 0,
                   palette_bgra: bytes | bytearray | None = None) -> QuantizedImage:
-    """Quantize RGBA data to AS1 palette indices.
+    """Quantize RGBA data to Locoland palette indices.
 
     Input may be an iterable/list of (r,g,b,a) tuples or a flat RGBA byte buffer.
     If palette_bgra is provided, it is used for nearest-color lookup.

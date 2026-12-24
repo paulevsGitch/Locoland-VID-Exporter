@@ -39,8 +39,10 @@ HELPER_OBJECT_NAMES = {
 
 RIG_COLLECTION_NAME = "Locoland Export Rig"
 LEGACY_RIG_COLLECTION_NAME = "AS1 VID Export Rig"
-MODEL_COLLECTION_NAME = "AS1 VID Export Model"
-OBJECT_ROOT_NAME = "AS1VID_ObjectRoot"
+MODEL_COLLECTION_NAME = "Locoland Export Model"
+LEGACY_MODEL_COLLECTION_NAMES = ("AS1 VID Export Model",)
+OBJECT_ROOT_NAME = "Locoland_ObjectRoot"
+LEGACY_OBJECT_ROOT_NAMES = ("AS1VID_ObjectRoot", "LocolandVID_ObjectRoot")
 
 MAX_TEMPLATE_PIVOT_LOCATION = (0.0, 0.0, 0.0)
 MAX_TEMPLATE_CLIP_START = 0.01
@@ -49,10 +51,10 @@ LOCOLAND_CAMERA_ORTHO_SCALE = 5.0
 
 RENDERABLE_MODEL_TYPES = {"MESH", "CURVE", "SURFACE", "META", "FONT"}
 
-def apply_as1_render_setup(context):
+def apply_locoland_render_setup(context):
     """Apply export resolution and transparent-film settings."""
     scene = context.scene
-    settings = getattr(scene, "as1_vid_export", None)
+    settings = getattr(scene, "locoland_vid_export", None)
     scene.render.resolution_x = int(getattr(settings, "render_width", 120)) if settings is not None else 120
     scene.render.resolution_y = int(getattr(settings, "render_height", 120)) if settings is not None else 120
     scene.render.resolution_percentage = 100
@@ -64,8 +66,25 @@ def apply_as1_render_setup(context):
         pass
     return scene
 
-def _ensure_collection(context, name="AS1 VID Export"):
-    """Find or create a collection, migrating the previous rig name when needed."""
+def _collection_tree_contains(root, target) -> bool:
+    """Return whether *target* is linked anywhere below a collection root."""
+    if root is target:
+        return True
+    try:
+        return any(_collection_tree_contains(child, target) for child in root.children)
+    except Exception:
+        return False
+
+
+def scene_has_locoland_rig(scene) -> bool:
+    """Check setup state by the rig collection actually linked in this scene."""
+    import bpy
+    rig = bpy.data.collections.get(RIG_COLLECTION_NAME)
+    return bool(rig is not None and _collection_tree_contains(scene.collection, rig))
+
+
+def _ensure_collection(context, name="Locoland Export"):
+    """Find or create a collection and make sure it is linked into this scene."""
     import bpy
     coll = bpy.data.collections.get(name)
     if coll is None and name == RIG_COLLECTION_NAME:
@@ -75,7 +94,11 @@ def _ensure_collection(context, name="AS1 VID Export"):
             coll = legacy
     if coll is None:
         coll = bpy.data.collections.new(name)
-        context.scene.collection.children.link(coll)
+    if not _collection_tree_contains(context.scene.collection, coll):
+        try:
+            context.scene.collection.children.link(coll)
+        except RuntimeError:
+            pass
     return coll
 
 def _link_to_collection(obj, coll):
@@ -116,6 +139,145 @@ def camera_config_from_settings(settings=None) -> dict:
         "pivot_rotation": (0.0, 0.0, math.radians(yaw_deg)),
     }
 
+DEFAULT_CAMERA_SETTINGS = {
+    "camera_height": 76.0406,
+    "camera_distance": 64.9448,
+    "camera_target_z": 0.0,
+    "camera_ortho_scale": 5.0,
+    "camera_shift_x": 0.0,
+    "camera_shift_y": 0.0,
+    "camera_yaw_offset_deg": 0.0,
+}
+DEFAULT_SUN_SETTINGS = {
+    # Direction from the sprite toward the Sun. Aiming at the pivot origin makes
+    # the Sun rays travel in the opposite direction, from the left/viewer side.
+    "lighting_direct_location": (-0.49, -0.35, 0.80),
+    "lighting_direct_target": (0.0, 0.0, 0.0),
+    "lighting_direct_energy": 5.0,
+    "lighting_direct_angle": math.radians(2.5),
+    "lighting_direct_shadow": True,
+}
+
+
+def _ensure_locoland_world(scene):
+    """Configure the neutral Locoland world ambience without changing other nodes."""
+    import bpy
+    world = scene.world
+    if world is None:
+        world = bpy.data.worlds.new("Locoland World")
+        scene.world = world
+    world.color = (0.55, 0.60, 0.70)
+    world.use_nodes = True
+    tree = world.node_tree
+    nodes = tree.nodes
+    background = next((node for node in nodes if node.type == "BACKGROUND"), None)
+    if background is None:
+        background = nodes.new("ShaderNodeBackground")
+    world_outputs = [node for node in nodes if node.type == "OUTPUT_WORLD"]
+    output = next(
+        (node for node in world_outputs if bool(getattr(node, "is_active_output", False))),
+        world_outputs[0] if world_outputs else None,
+    )
+    if output is None:
+        output = nodes.new("ShaderNodeOutputWorld")
+    try:
+        for candidate in world_outputs:
+            candidate.is_active_output = candidate == output
+        output.is_active_output = True
+    except Exception:
+        pass
+    color_socket = background.inputs.get("Color")
+    if color_socket is not None:
+        # The world color is a fixed export-scene requirement; remove any existing
+        # link to the Background color input so the configured value is effective.
+        for link in list(tree.links):
+            if link.to_node == background and link.to_socket == color_socket:
+                tree.links.remove(link)
+        color_socket.default_value = (0.55, 0.60, 0.70, 1.0)
+    strength_socket = background.inputs.get("Strength")
+    if strength_socket is not None:
+        strength_socket.default_value = 0.25
+    surface = output.inputs.get("Surface")
+    if surface is not None:
+        # Setup Scene must guarantee that the requested Locoland world
+        # ambience is the actual World output, even in files that already
+        # had a custom World shader connected.
+        for link in list(tree.links):
+            if link.to_node == output and link.to_socket == surface:
+                tree.links.remove(link)
+        tree.links.new(background.outputs.get("Background"), surface)
+    return world
+
+
+def _switch_active_view_to_camera(context) -> None:
+    """Switch the invoking 3D View area to the newly configured active camera."""
+    area = getattr(context, "area", None)
+    if area is None or getattr(area, "type", None) != "VIEW_3D":
+        return
+    space = getattr(area.spaces, "active", None)
+    region_3d = getattr(space, "region_3d", None)
+    if region_3d is not None:
+        region_3d.view_perspective = "CAMERA"
+
+
+def setup_locoland_scene(context) -> dict:
+    """Apply the standard render/world settings and create the camera + Sun rig."""
+    scene = context.scene
+    if scene_has_locoland_rig(scene):
+        raise RuntimeError("Locoland Export Rig already exists in this scene")
+
+    # Scene-level render settings are intentionally set only by Setup Scene.
+    scene.render.engine = "CYCLES"
+    # Keep both the generic render filter and Cycles pixel filter crisp for
+    # low-resolution game sprites. Cycles uses ``filter_width`` (in pixels).
+    scene.render.filter_size = 0.25
+    scene.render.film_transparent = True
+    scene.view_settings.view_transform = "Standard"
+    cycles = getattr(scene, "cycles", None)
+    if cycles is None:
+        raise RuntimeError("Cycles settings are unavailable in this Blender build")
+    cycles.device = "GPU"
+    cycles.filter_width = 0.25
+    cycles.samples = 64
+    cycles.preview_samples = 16
+    cycles.use_denoising = False
+    cycles.use_preview_denoising = False
+    _ensure_locoland_world(scene)
+    apply_locoland_render_setup(context)
+
+    settings = getattr(scene, "locoland_vid_export", None)
+    previous_rig = None
+    try:
+        import bpy
+        previous_rig = bpy.data.collections.get(RIG_COLLECTION_NAME)
+        if previous_rig is None:
+            previous_rig = bpy.data.collections.get(LEGACY_RIG_COLLECTION_NAME)
+        camera_info = apply_locoland_camera_rig(context)
+        apply_locoland_lighting(context)
+        if settings is not None:
+            try:
+                apply_camera_background(context, getattr(settings, "camera_background_image", None))
+            except Exception:
+                # A missing optional background image must not abort scene setup.
+                pass
+        _switch_active_view_to_camera(context)
+        return {"camera": camera_info, "rig_collection": RIG_COLLECTION_NAME}
+    except Exception:
+        # If this command created a brand-new rig and failed halfway, remove only
+        # that partial collection so Setup Scene remains available in the UI.
+        try:
+            import bpy
+            if previous_rig is None:
+                partial = bpy.data.collections.get(RIG_COLLECTION_NAME)
+                if partial is not None:
+                    for obj in list(partial.objects):
+                        bpy.data.objects.remove(obj, do_unlink=True)
+                    bpy.data.collections.remove(partial)
+        except Exception:
+            pass
+        raise
+
+
 def get_camera_pivot(*, create_missing: bool = False, collection=None):
     """Return the camera-rotation Empty, migrating the legacy name if needed.
 
@@ -152,7 +314,7 @@ def get_camera_pivot(*, create_missing: bool = False, collection=None):
     return pivot
 
 
-def apply_as1_camera_rig(context, *, create_missing: bool = True) -> dict:
+def apply_locoland_camera_rig(context, *, create_missing: bool = True) -> dict:
     """Apply the selected Max2011 camera calibration to the helper rig.
 
     This is render-camera calibration only. It never rotates/scales imported
@@ -162,7 +324,7 @@ def apply_as1_camera_rig(context, *, create_missing: bool = True) -> dict:
     """
     import bpy
     scene = context.scene
-    settings = getattr(scene, "as1_vid_export", None)
+    settings = getattr(scene, "locoland_vid_export", None)
     cfg = camera_config_from_settings(settings)
     rig_col = _ensure_collection(context, RIG_COLLECTION_NAME)
 
@@ -353,7 +515,7 @@ def apply_camera_background(context, image=None):
     scene = context.scene
     camera = getattr(scene, "camera", None)
     if image is None:
-        settings = getattr(scene, "as1_vid_export", None)
+        settings = getattr(scene, "locoland_vid_export", None)
         image = getattr(settings, "camera_background_image", None) if settings else None
     if camera is None or getattr(camera, "type", None) != "CAMERA":
         if image is None:
@@ -502,7 +664,7 @@ def _migrate_legacy_sun_angle(settings) -> None:
         pass
 
 
-def apply_as1_lighting(context):
+def apply_locoland_lighting(context):
     """Apply the one configurable Sun light used by all Locoland render modes.
 
     Position and aim are local to the camera pivot. No fill lights, world
@@ -513,7 +675,7 @@ def apply_as1_lighting(context):
     import bpy
 
     scene = context.scene
-    settings = getattr(scene, "as1_vid_export", None)
+    settings = getattr(scene, "locoland_vid_export", None)
     _migrate_legacy_sun_angle(settings)
     collection = _ensure_collection(context, RIG_COLLECTION_NAME)
     pivot = get_camera_pivot(create_missing=True, collection=collection)
@@ -525,12 +687,25 @@ def apply_as1_lighting(context):
     _remove_legacy_lighting_objects()
 
     sun = _ensure_sun_object(context, collection)
+    # The Sun is a child of the same pivot as the camera. Direction exports
+    # rotate this pivot, so the light's position and aiming direction remain
+    # camera-relative and always illuminate the sprite from the same side.
     sun.parent = pivot
+    try:
+        from mathutils import Matrix
+        sun.matrix_parent_inverse = Matrix.Identity(4)
+    except Exception:
+        pass
+    try:
+        sun.parent_type = "OBJECT"
+        sun.rotation_mode = "XYZ"
+    except Exception:
+        pass
     sun.location = tuple(float(v) for v in getattr(
-        settings, "lighting_direct_location", (-1.35, -4.95, 8.10)
+        settings, "lighting_direct_location", (-0.49, -0.35, 0.80)
     ))
     _look_at_local_point(sun, tuple(float(v) for v in getattr(
-        settings, "lighting_direct_target", (0.0, -0.18, 0.66)
+        settings, "lighting_direct_target", (0.0, 0.0, 0.0)
     )))
     sun.scale = (1.0, 1.0, 1.0)
     sun.hide_render = False
@@ -540,7 +715,7 @@ def apply_as1_lighting(context):
         pass
 
     light_data = sun.data
-    light_data.energy = max(0.0, float(getattr(settings, "lighting_direct_energy", 3.10)))
+    light_data.energy = max(0.0, float(getattr(settings, "lighting_direct_energy", 5.0)))
     light_data.angle = max(0.0, min(math.pi, float(getattr(
         settings, "lighting_direct_angle", math.radians(2.5)
     ))))
@@ -574,6 +749,8 @@ def exportable_objects(context, selected_only: bool = True):
         try:
             import bpy
             root = bpy.data.objects.get(OBJECT_ROOT_NAME)
+            if root is None:
+                root = next((bpy.data.objects.get(name) for name in LEGACY_OBJECT_ROOT_NAMES if bpy.data.objects.get(name) is not None), None)
         except Exception:
             root = None
         if root is not None:
@@ -596,6 +773,8 @@ def exportable_objects(context, selected_only: bool = True):
         try:
             import bpy
             col = bpy.data.collections.get(MODEL_COLLECTION_NAME)
+            if col is None:
+                col = next((bpy.data.collections.get(name) for name in LEGACY_MODEL_COLLECTION_NAMES if bpy.data.collections.get(name) is not None), None)
             if col:
                 for obj in col.all_objects:
                     if obj.type in allowed and obj.name not in HELPER_OBJECT_NAMES and not obj.hide_render and not obj.hide_get():
@@ -627,7 +806,7 @@ def object_core_objects(context) -> list:
     Object Core must not depend on the current Blender selection; a selected
     helper/proxy plane can otherwise become the exported object.  Preference:
       1) objects inside Locoland VID Export Model collection;
-      2) descendants of AS1VID_ObjectRoot;
+      2) descendants of LocolandVID_ObjectRoot;
       3) all non-helper renderable scene objects as a last-resort fallback.
     """
     import bpy
@@ -640,6 +819,8 @@ def object_core_objects(context) -> list:
             out.append(obj)
 
     col = bpy.data.collections.get(MODEL_COLLECTION_NAME)
+    if col is None:
+        col = next((bpy.data.collections.get(name) for name in LEGACY_MODEL_COLLECTION_NAMES if bpy.data.collections.get(name) is not None), None)
     if col is not None:
         try:
             for obj in col.all_objects:
@@ -651,6 +832,8 @@ def object_core_objects(context) -> list:
         return out
 
     root = bpy.data.objects.get(OBJECT_ROOT_NAME)
+    if root is None:
+        root = next((bpy.data.objects.get(name) for name in LEGACY_OBJECT_ROOT_NAMES if bpy.data.objects.get(name) is not None), None)
     if root is not None:
         for obj in _object_and_descendants(root):
             add(obj)
@@ -743,7 +926,7 @@ def center_objects_to_origin(objects):
     strict-original workflow, and it is invoked only by the explicit
     Center Object To Scene button.  It does not touch the camera.
 
-    If imported parts are parented under AS1VID_ObjectRoot, move the root once.
+    If imported parts are parented under LocolandVID_ObjectRoot, move the root once.
     Otherwise move top-level transform roots once, so multi-part objects keep
     their relative offsets.
     """

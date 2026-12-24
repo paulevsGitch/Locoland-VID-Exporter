@@ -142,17 +142,92 @@ def _production_preflight(context, settings, path: str, *, operation: str, needs
 
 
 
-class AS1VID_OT_update_light:
-    bl_idname = "as1vid.update_light"
+class LocolandVID_OT_setup_scene:
+    bl_idname = "locoland.setup_scene"
+    bl_label = "Setup Scene"
+    bl_description = "Create the standard Locoland camera and Sun rig and configure the scene for export"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        try:
+            from .scene_setup import scene_has_locoland_rig
+            return context.scene is not None and not scene_has_locoland_rig(context.scene)
+        except Exception:
+            return context.scene is not None
+
+    def execute(self, context):
+        settings = getattr(context.scene, "locoland_vid_export", None)
+        try:
+            from .scene_setup import setup_locoland_scene
+            info = setup_locoland_scene(context)
+            if settings is not None:
+                _append_log(settings, "Scene setup complete: Cycles, transparent film, Standard view transform, Locoland camera and Sun rig created")
+            self.report({"INFO"}, "Locoland scene is ready")
+        except Exception as exc:
+            if settings is not None:
+                _append_log(settings, f"Setup Scene failed: {exc}")
+            self.report({"ERROR"}, f"Setup Scene failed: {exc}")
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class LocolandVID_OT_reset_light:
+    bl_idname = "locoland.reset_light"
+    bl_label = "Reset Sun"
+    bl_description = "Restore the developer-specified default Sun position, aim, strength and angle"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        settings = context.scene.locoland_vid_export
+        try:
+            from .scene_setup import DEFAULT_SUN_SETTINGS, apply_locoland_lighting
+            for name, value in DEFAULT_SUN_SETTINGS.items():
+                setattr(settings, name, value)
+            apply_locoland_lighting(context)
+            _append_log(settings, "Sun reset to Locoland defaults: Strength 5, white, direction (-0.49, -0.35, 0.80), Angle 2.5°")
+            self.report({"INFO"}, "Sun reset to defaults")
+        except Exception as exc:
+            _append_log(settings, f"Reset Sun failed: {exc}")
+            self.report({"ERROR"}, f"Reset Sun failed: {exc}")
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class LocolandVID_OT_reset_camera:
+    bl_idname = "locoland.reset_camera"
+    bl_label = "Reset Camera"
+    bl_description = "Restore the standard Locoland camera height, distance, target and framing"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        settings = context.scene.locoland_vid_export
+        try:
+            from .scene_setup import DEFAULT_CAMERA_SETTINGS, apply_locoland_camera_rig, apply_camera_background
+            for name, value in DEFAULT_CAMERA_SETTINGS.items():
+                setattr(settings, name, value)
+            info = apply_locoland_camera_rig(context)
+            apply_camera_background(context, getattr(settings, "camera_background_image", None))
+            _append_log(settings, "Camera reset to Locoland defaults")
+            self.report({"INFO"}, "Camera reset to defaults")
+        except Exception as exc:
+            _append_log(settings, f"Reset Camera failed: {exc}")
+            self.report({"ERROR"}, f"Reset Camera failed: {exc}")
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class LocolandVID_OT_update_light:
+    bl_idname = "locoland.update_light"
     bl_label = "Update Light"
     bl_description = "Create or update the single Locoland Sun from the current settings"
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
-        settings = context.scene.as1_vid_export
+        settings = context.scene.locoland_vid_export
         try:
-            from .scene_setup import apply_as1_lighting
-            apply_as1_lighting(context)
+            from .scene_setup import apply_locoland_lighting
+            apply_locoland_lighting(context)
             _append_log(
                 settings,
                 "Locoland Sun updated: "
@@ -168,14 +243,14 @@ class AS1VID_OT_update_light:
         return {"FINISHED"}
 
 
-class AS1VID_OT_apply_export_preset:
-    bl_idname = "as1vid.apply_export_preset"
+class LocolandVID_OT_apply_export_preset:
+    bl_idname = "locoland.apply_export_preset"
     bl_label = "Apply Export Preset"
     bl_description = "Apply the selected Locoland VID export preset"
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
-        s = context.scene.as1_vid_export
+        s = context.scene.locoland_vid_export
         try:
             from .export_modes import apply_export_mode
             preset = apply_export_mode(s, getattr(s, "export_mode", "UNIT_MONSTER_VIDZ"))
@@ -189,17 +264,17 @@ class AS1VID_OT_apply_export_preset:
 
 
 
-class AS1VID_OT_apply_camera:
-    bl_idname = "as1vid.apply_camera"
+class LocolandVID_OT_apply_camera:
+    bl_idname = "locoland.apply_camera"
     bl_label = "Apply Camera"
     bl_description = "Create or update the Locoland camera rig from the current camera settings"
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
-        settings = context.scene.as1_vid_export
+        settings = context.scene.locoland_vid_export
         try:
-            from .scene_setup import apply_as1_camera_rig, apply_camera_background
-            info = apply_as1_camera_rig(context)
+            from .scene_setup import apply_locoland_camera_rig, apply_camera_background
+            info = apply_locoland_camera_rig(context)
             try:
                 apply_camera_background(context, getattr(settings, "camera_background_image", None))
             except Exception as bg_exc:
@@ -220,8 +295,8 @@ class AS1VID_OT_apply_camera:
         return {"FINISHED"}
 
 
-class AS1VID_OT_load_camera_background:
-    bl_idname = "as1vid.load_camera_background"
+class LocolandVID_OT_load_camera_background:
+    bl_idname = "locoland.load_camera_background"
     bl_label = "Load Background Image"
     bl_description = "Load an image file and assign it as the viewport-only camera background reference"
     bl_options = {"REGISTER", "UNDO"}
@@ -234,7 +309,7 @@ class AS1VID_OT_load_camera_background:
 
     def execute(self, context):
         import bpy
-        settings = context.scene.as1_vid_export
+        settings = context.scene.locoland_vid_export
         path = bpy.path.abspath(str(getattr(self, "filepath", "") or "").strip())
         if not path or not os.path.isfile(path):
             self.report({"WARNING"}, "Choose a valid image file")
@@ -265,8 +340,8 @@ class AS1VID_OT_load_camera_background:
         return {"FINISHED"}
 
 
-class AS1VID_OT_center_object_to_scene:
-    bl_idname = "as1vid.center_object_to_scene"
+class LocolandVID_OT_center_object_to_scene:
+    bl_idname = "locoland.center_object_to_scene"
     bl_label = "Center Object To Scene"
     bl_description = "Move the current single-scene model so its bounding box center is on scene origin and its bottom rests on Z=0. Does not move or fit the camera."
     bl_options = {"REGISTER", "UNDO"}
@@ -274,7 +349,7 @@ class AS1VID_OT_center_object_to_scene:
     def execute(self, context):
         try:
             from .scene_setup import center_objects_to_origin, exportable_objects
-            s = context.scene.as1_vid_export
+            s = context.scene.locoland_vid_export
             # Prefer the Locoland export-model collection / model root.
             # If no imported model collection exists, fall back to selected renderable objects.
             objs = exportable_objects(context, selected_only=False)
@@ -296,7 +371,7 @@ class AS1VID_OT_center_object_to_scene:
             self.report({"INFO"}, _compact_status_message(msg))
         except Exception as exc:
             try:
-                _append_log(context.scene.as1_vid_export, f"Center Object To Scene failed: {exc}")
+                _append_log(context.scene.locoland_vid_export, f"Center Object To Scene failed: {exc}")
             except Exception:
                 pass
             self.report({"ERROR"}, f"Center Object To Scene failed: {exc}")
@@ -310,7 +385,7 @@ def _ensure_supported_baseline_format(settings):
     apply_export_mode(settings, canonical_export_mode_key(getattr(settings, "export_mode", "")))
 
 
-def _as1_should_capture_z_words(settings) -> bool:
+def _locoland_should_capture_z_words(settings) -> bool:
     """Return whether the selected Locoland profile writes inline VID-Z words."""
     return (
         str(getattr(settings, "writer_mode", "")) == "OBJECT_PSEUDO3D"
@@ -322,9 +397,9 @@ def _as1_should_capture_z_words(settings) -> bool:
 
 def _apply_locoland_camera_calibration(context, settings, direction_count: int):
     """Apply the configured Locoland camera and lighting rigs."""
-    from .scene_setup import apply_as1_camera_rig, apply_as1_lighting
-    info = apply_as1_camera_rig(context)
-    apply_as1_lighting(context)
+    from .scene_setup import apply_locoland_camera_rig, apply_locoland_lighting
+    info = apply_locoland_camera_rig(context)
+    apply_locoland_lighting(context)
     _append_log(
         settings,
         f"Camera: Locoland calibration; height={settings.camera_height:.4f}; "
@@ -377,11 +452,25 @@ def _warn_capture_edges(settings, edge: dict, report_fn=None):
 
 
 
-def _render_current_rgba(context, *, frame_index: int = 0, do_render: bool = True):
+def _render_current_rgba(
+    context,
+    *,
+    frame_index: int = 0,
+    do_render: bool = True,
+    unpremultiply: bool = True,
+    external_exr_dir: str | None = None,
+    external_exr_prefix: str | None = None,
+):
     """Capture the Blender render buffer without changing scene materials."""
     from .render.capture import render_current_rgba
 
-    width, height, rgba = render_current_rgba(context, do_render=do_render)
+    width, height, rgba = render_current_rgba(
+        context,
+        do_render=do_render,
+        unpremultiply=unpremultiply,
+        external_exr_dir=external_exr_dir,
+        external_exr_prefix=external_exr_prefix,
+    )
     edge = _alpha_edge_report(width, height, rgba, frame_index)
     edge["attempt"] = 1
     edge["guard_attempt"] = 1
@@ -587,15 +676,15 @@ def _restore_object_core_isolation(context, states):
         restore_object_render_isolation(context, states)
 
 
-class AS1VID_OT_export_current_frame:
-    bl_idname = "as1vid.export_current_frame"
+class LocolandVID_OT_export_current_frame:
+    bl_idname = "locoland.export_current_frame"
     bl_label = "Render Current Frame to VID"
     bl_description = "Render current camera and write one Locoland HEAD+PAL+DATA VID"
     bl_options = {"REGISTER"}
 
     def execute(self, context):
-        from .vid.writer import write_as1_vid
-        settings = context.scene.as1_vid_export
+        from .vid.writer import write_locoland_vid
+        settings = context.scene.locoland_vid_export
         settings.render_log = ""
         path = _require_output_path_selected(context, settings, self)
         if not path:
@@ -605,36 +694,50 @@ class AS1VID_OT_export_current_frame:
         isolation = []
         progress_started = False
         success = False
+        position_session = None
         try:
             _ensure_supported_baseline_format(settings)
             _begin_export_progress(context, settings, "Single frame export", 4, "Preparing scene")
             progress_started = True
             _append_log(settings, f"Export current frame started: {path}; writer_mode={getattr(settings, 'writer_mode', 'SAFE_SPRITE_BASELINE')}")
             _apply_locoland_camera_calibration(context, settings, 1)
-            from .scene_setup import apply_as1_render_setup
-            apply_as1_render_setup(context)
+            from .scene_setup import apply_locoland_render_setup
+            apply_locoland_render_setup(context)
             objs = _resolve_export_objects(context, settings)
             if not objs:
                 raise RuntimeError("No export objects found")
             isolation = _begin_object_core_isolation(context, settings, objs)
             _append_log(settings, "Camera framing: selected camera prepared; no per-frame recenter")
             _append_log(settings, f"Rendering current frame, size={context.scene.render.resolution_x}x{context.scene.render.resolution_y}, camera={context.scene.camera.name if context.scene.camera else 'None'}")
-            _update_export_progress(context, settings, 1, 4, "Rendering color pass")
-            width, height, rgba, edge_report = _render_current_rgba(context, frame_index=0, do_render=settings.render_before_export)
+            needs_z = _locoland_should_capture_z_words(settings)
+            if needs_z:
+                from .render.depth_capture import begin_position_pass_capture
+                position_session = begin_position_pass_capture(context)
+            _update_export_progress(context, settings, 1, 4, "Rendering color and Position passes")
+            # Object with Z needs a fresh render so its Position data is emitted
+            # alongside color, even when Render before export is disabled.
+            width, height, rgba, edge_report = _render_current_rgba(
+                context, frame_index=0,
+                do_render=(bool(settings.render_before_export) or needs_z),
+                unpremultiply=not needs_z,
+                external_exr_dir=(position_session.get("tmpdir") if needs_z else None),
+                external_exr_prefix=(position_session.get("color_prefix") if needs_z else None),
+            )
             _update_export_progress(context, settings, 2, 4, "Capturing payload")
             _append_log(settings, f"Render captured: {width}x{height}, bytes={len(rgba)}, attempt={edge_report.get('attempt', 1)}/{edge_report.get('guard_attempts', 1)}, auto_expand_removed=1 expanded={edge_report.get('expanded_count', 0)}")
             _warn_capture_edges(settings, edge_report, self.report)
             z_frames = None
-            if _as1_should_capture_z_words(settings):
-                from .render.depth_capture import capture_z_words_for_current_view
-                zres = capture_z_words_for_current_view(context, path, 0, rgba)
+            if needs_z:
+                from .render.depth_capture import finish_position_pass_capture
+                zres = finish_position_pass_capture(context, position_session, rgba)
+                position_session = None
                 for warning in zres.warnings:
                     _append_log(settings, warning)
                     self.report({"WARNING"}, _compact_status_message(warning))
-                _append_log(settings, f"Inline VID-Z captured: min={zres.min_z_word}, max={zres.max_z_word}")
+                _append_log(settings, f"Inline VID-Z captured from Position: min={zres.min_z_word}, max={zres.max_z_word}")
                 z_frames = [zres.z_words]
             _update_export_progress(context, settings, 3, 4, "Writing VID")
-            result = write_as1_vid(path, settings, [rgba], width, height, zword_frames=z_frames)
+            result = write_locoland_vid(path, settings, [rgba], width, height, zword_frames=z_frames)
             _verify_vid_output_written(settings, result)
             for w in result.warnings:
                 _append_log(settings, w)
@@ -648,14 +751,20 @@ class AS1VID_OT_export_current_frame:
             self.report({"ERROR"}, f"Export failed: {exc}")
             return {"CANCELLED"}
         finally:
+            if position_session is not None:
+                try:
+                    from .render.depth_capture import cancel_position_pass_capture
+                    cancel_position_pass_capture(position_session)
+                except Exception:
+                    pass
             _restore_object_core_isolation(context, isolation)
             if progress_started:
                 _end_export_progress(context, settings, success=success, note=("Export finished" if success else "Export stopped"))
         return {"FINISHED"}
 
 
-class AS1VID_OT_render_directions:
-    bl_idname = "as1vid.render_directions"
+class LocolandVID_OT_render_directions:
+    bl_idname = "locoland.render_directions"
     bl_label = "Render Direction Sequence"
     bl_description = "Rotate the camera pivot and export 8/16/32 direction frames to one VID"
     bl_options = {"REGISTER"}
@@ -664,8 +773,8 @@ class AS1VID_OT_render_directions:
 
     def execute(self, context):
         from .scene_setup import get_camera_pivot, rotate_camera_pivot_for_direction
-        from .vid.writer import write_as1_vid
-        settings = context.scene.as1_vid_export
+        from .vid.writer import write_locoland_vid
+        settings = context.scene.locoland_vid_export
         settings.render_log = ""
         path = _require_output_path_selected(context, settings, self)
         if not path:
@@ -686,8 +795,8 @@ class AS1VID_OT_render_directions:
             progress_started = True
             _append_log(settings, f"Direction export started: directions={count}, requested={requested_count}, path={path}; writer_mode={getattr(settings, 'writer_mode', 'SAFE_SPRITE_BASELINE')}")
             _apply_locoland_camera_calibration(context, settings, count)
-            from .scene_setup import apply_as1_render_setup
-            apply_as1_render_setup(context)
+            from .scene_setup import apply_locoland_render_setup
+            apply_locoland_render_setup(context)
             pivot = get_camera_pivot()
             base_pivot_loc = pivot.location.copy() if pivot else None
             base_pivot_rot = pivot.rotation_euler.copy() if pivot else None
@@ -739,25 +848,50 @@ class AS1VID_OT_render_directions:
                 angle = base_z_deg + 360.0 * source_di / max(1, source_count)
                 _append_log(settings, f"Rendering direction {i + 1}/{count} from source view {source_di + 1}/{source_count}, angle={angle:.3f} deg")
                 _append_log(settings, f"Camera framing: no per-direction recenter for exported dir {i + 1}/{count}")
-                w, h, rgba, edge_report = _render_current_rgba(context, frame_index=i, do_render=True)
-                _append_log(settings, f"Captured direction {i + 1}/{count}: {w}x{h}, bytes={len(rgba)}, attempt={edge_report.get('attempt', 1)}/{edge_report.get('guard_attempts', 1)}, auto_expand_removed=1 expanded={edge_report.get('expanded_count', 0)}")
-                _warn_capture_edges(settings, edge_report, self.report)
-                if width is None:
-                    width, height = w, h
-                elif width != w or height != h:
-                    raise RuntimeError("Render resolution changed during direction sequence")
-                frames.append(rgba)
-                if _as1_should_capture_z_words(settings):
-                    from .render.depth_capture import capture_z_words_for_current_view
-                    zres = capture_z_words_for_current_view(context, path, i, rgba)
-                    for warning in zres.warnings:
-                        _append_log(settings, warning)
-                        self.report({"WARNING"}, _compact_status_message(warning))
-                    z_frames.append(zres.z_words)
-                    _append_log(settings, f"Captured Z direction {i + 1}/{count}: min={zres.min_z_word}, max={zres.max_z_word}")
+                direction_position_session = None
+                needs_z = _locoland_should_capture_z_words(settings)
+                try:
+                    if needs_z:
+                        from .render.depth_capture import begin_position_pass_capture
+                        direction_position_session = begin_position_pass_capture(context)
+                    w, h, rgba, edge_report = _render_current_rgba(
+                        context,
+                        frame_index=i,
+                        do_render=True,
+                        unpremultiply=not needs_z,
+                        external_exr_dir=(
+                            direction_position_session.get("tmpdir") if needs_z else None
+                        ),
+                        external_exr_prefix=(
+                            direction_position_session.get("color_prefix") if needs_z else None
+                        ),
+                    )
+                    _append_log(settings, f"Captured direction {i + 1}/{count}: {w}x{h}, bytes={len(rgba)}, attempt={edge_report.get('attempt', 1)}/{edge_report.get('guard_attempts', 1)}, auto_expand_removed=1 expanded={edge_report.get('expanded_count', 0)}")
+                    _warn_capture_edges(settings, edge_report, self.report)
+                    if width is None:
+                        width, height = w, h
+                    elif width != w or height != h:
+                        raise RuntimeError("Render resolution changed during direction sequence")
+                    frames.append(rgba)
+                    if needs_z:
+                        from .render.depth_capture import finish_position_pass_capture
+                        zres = finish_position_pass_capture(context, direction_position_session, rgba)
+                        direction_position_session = None
+                        for warning in zres.warnings:
+                            _append_log(settings, warning)
+                            self.report({"WARNING"}, _compact_status_message(warning))
+                        z_frames.append(zres.z_words)
+                        _append_log(settings, f"Captured Position Z direction {i + 1}/{count}: min={zres.min_z_word}, max={zres.max_z_word}")
+                finally:
+                    if direction_position_session is not None:
+                        try:
+                            from .render.depth_capture import cancel_position_pass_capture
+                            cancel_position_pass_capture(direction_position_session)
+                        except Exception:
+                            pass
             wm.progress_update(count)
             _update_export_progress(context, settings, count, max(1, count + 1), "Writing VID")
-            result = write_as1_vid(path, settings, frames, width, height, zword_frames=(z_frames if z_frames else None))
+            result = write_locoland_vid(path, settings, frames, width, height, zword_frames=(z_frames if z_frames else None))
             _verify_vid_output_written(settings, result)
             for wmsg in result.warnings:
                 _append_log(settings, wmsg)
@@ -799,8 +933,8 @@ class AS1VID_OT_render_directions:
 
 
 
-class AS1VID_OT_render_animation:
-    bl_idname = "as1vid.render_animation"
+class LocolandVID_OT_render_animation:
+    bl_idname = "locoland.render_animation"
     bl_label = "Animation"
     bl_description = (
         "Render every Blender timeline frame from Scene Start to Scene End into one VID. "
@@ -809,7 +943,7 @@ class AS1VID_OT_render_animation:
     bl_options = {"REGISTER"}
 
     def _start_modal(self, context):
-        settings = context.scene.as1_vid_export
+        settings = context.scene.locoland_vid_export
         settings.render_log = ""
         if bool(getattr(settings, "export_busy", False)):
             self.report({"WARNING"}, "Another export is already running")
@@ -871,11 +1005,12 @@ class AS1VID_OT_render_animation:
         self._frames = frames
         self._frame_index = 0
         self._rgba_frames = []
-        self._zword_frames = [] if _as1_should_capture_z_words(settings) else None
+        self._zword_frames = [] if _locoland_should_capture_z_words(settings) else None
         self._width = None
         self._height = None
         self._old_frame = int(scene.frame_current)
         self._render_session = None
+        self._position_session = None
         self._timer = None
         self._window_manager = context.window_manager
         self._isolation = []
@@ -927,13 +1062,26 @@ class AS1VID_OT_render_animation:
         frame_number = int(self._frames[self._frame_index])
         self._scene.frame_set(frame_number)
         context.view_layer.update()
+        if self._zword_frames is not None:
+            from .render.depth_capture import begin_position_pass_capture
+            self._position_session = begin_position_pass_capture(context)
         _update_export_progress(
             context, self._settings, self._frame_index, len(self._frames),
             f"Rendering Blender frame {frame_number} ({self._frame_index + 1}/{len(self._frames)})",
         )
         _append_log(self._settings, f"Animation frame render: scene_frame={frame_number}")
         self._render_session = begin_render_capture_async(
-            context, label=f"animation frame {frame_number}"
+            context,
+            label=f"animation frame {frame_number}",
+            unpremultiply=self._position_session is None,
+            external_exr_dir=(
+                self._position_session.get("tmpdir")
+                if self._position_session is not None else None
+            ),
+            external_exr_prefix=(
+                self._position_session.get("color_prefix")
+                if self._position_session is not None else None
+            ),
         )
 
     def _consume_rendered_frame(self, context):
@@ -948,18 +1096,17 @@ class AS1VID_OT_render_animation:
 
         frame_index = self._frame_index
         if self._zword_frames is not None:
-            # Inline VID-Z is intrinsic to the selected Object with Z profile.
-            # It is captured for this same timeline frame; no camera directions
-            # or additional animation ranges are generated.
-            from .render.depth_capture import capture_z_words_for_current_view
-            z_result = capture_z_words_for_current_view(
-                context, self._output_path, frame_index, rgba
-            )
+            # Position was emitted by the same Cycles render as the color frame.
+            from .render.depth_capture import finish_position_pass_capture
+            if self._position_session is None:
+                raise RuntimeError("Position pass session is missing for this animation frame")
+            z_result = finish_position_pass_capture(context, self._position_session, rgba)
+            self._position_session = None
             for warning in z_result.warnings:
                 _append_log(self._settings, warning)
                 self.report({"WARNING"}, _compact_status_message(warning))
             if z_result.z_words is None:
-                raise RuntimeError("Object with Z did not produce depth data for the current animation frame")
+                raise RuntimeError("Object with Z did not produce Position depth data for the current animation frame")
             self._zword_frames.append(z_result.z_words)
 
         self._rgba_frames.append(rgba)
@@ -979,7 +1126,7 @@ class AS1VID_OT_render_animation:
         )
 
     def _write_final_vid(self, context):
-        from .vid.writer import write_as1_vid
+        from .vid.writer import write_locoland_vid
         if self._cancel_requested:
             return
         if not self._rgba_frames:
@@ -998,7 +1145,7 @@ class AS1VID_OT_render_animation:
             f"Writing timeline animation VID: frames={len(self._rgba_frames)}; "
             f"size={self._width}x{self._height}; output={os.path.basename(self._output_path)}",
         )
-        result = write_as1_vid(
+        result = write_locoland_vid(
             self._output_path,
             self._settings,
             self._rgba_frames,
@@ -1044,6 +1191,14 @@ class AS1VID_OT_render_animation:
                 from .render.capture import cancel_render_capture_async
                 cancel_render_capture_async(context, session)
                 self._render_session = None
+        except Exception:
+            pass
+        try:
+            position_session = getattr(self, "_position_session", None)
+            if position_session is not None:
+                from .render.depth_capture import cancel_position_pass_capture
+                cancel_position_pass_capture(position_session)
+                self._position_session = None
         except Exception:
             pass
         try:
@@ -1147,35 +1302,47 @@ def make_classes():
     import bpy
     from bpy.props import EnumProperty, IntProperty, StringProperty
 
-    class _UpdateLight(AS1VID_OT_update_light, bpy.types.Operator):
+    class _SetupScene(LocolandVID_OT_setup_scene, bpy.types.Operator):
         pass
 
-    class _ApplyExportPreset(AS1VID_OT_apply_export_preset, bpy.types.Operator):
+    class _ResetLight(LocolandVID_OT_reset_light, bpy.types.Operator):
         pass
 
-    class _ApplyCamera(AS1VID_OT_apply_camera, bpy.types.Operator):
+    class _ResetCamera(LocolandVID_OT_reset_camera, bpy.types.Operator):
         pass
 
-    class _CenterObjectToScene(AS1VID_OT_center_object_to_scene, bpy.types.Operator):
+    class _UpdateLight(LocolandVID_OT_update_light, bpy.types.Operator):
         pass
 
-    class _LoadCameraBackground(AS1VID_OT_load_camera_background, bpy.types.Operator):
+    class _ApplyExportPreset(LocolandVID_OT_apply_export_preset, bpy.types.Operator):
+        pass
+
+    class _ApplyCamera(LocolandVID_OT_apply_camera, bpy.types.Operator):
+        pass
+
+    class _CenterObjectToScene(LocolandVID_OT_center_object_to_scene, bpy.types.Operator):
+        pass
+
+    class _LoadCameraBackground(LocolandVID_OT_load_camera_background, bpy.types.Operator):
         filepath: StringProperty(name="Image File", subtype="FILE_PATH")
         filter_glob: StringProperty(
             default="*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.tga;*.exr;*.hdr",
             options={"HIDDEN"},
         )
 
-    class _ExportCurrentFrame(AS1VID_OT_export_current_frame, bpy.types.Operator):
+    class _ExportCurrentFrame(LocolandVID_OT_export_current_frame, bpy.types.Operator):
         pass
 
-    class _RenderDirections(AS1VID_OT_render_directions, bpy.types.Operator):
+    class _RenderDirections(LocolandVID_OT_render_directions, bpy.types.Operator):
         direction_count: IntProperty(name="Direction Count", default=8, min=1, max=32)
 
-    class _RenderAnimation(AS1VID_OT_render_animation, bpy.types.Operator):
+    class _RenderAnimation(LocolandVID_OT_render_animation, bpy.types.Operator):
         pass
 
     return [
+        _SetupScene,
+        _ResetLight,
+        _ResetCamera,
         _UpdateLight,
         _ApplyExportPreset,
         _ApplyCamera,

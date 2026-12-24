@@ -7,7 +7,7 @@ import time
 
 def visual_render_enabled(context) -> bool:
     try:
-        settings = getattr(context.scene, "as1_vid_export", None)
+        settings = getattr(context.scene, "locoland_vid_export", None)
         if settings is None:
             return False
         return bool(getattr(settings, "visual_render_window", True))
@@ -67,7 +67,7 @@ def begin_visual_render(context, label: str = "Render"):
     except Exception:
         pass
     try:
-        settings = getattr(scene, "as1_vid_export", None)
+        settings = getattr(scene, "locoland_vid_export", None)
         if settings is not None:
             settings.export_progress_note = f"Rendering: {label}"[:256]
             settings.last_status = f"Rendering: {label}"[:256]
@@ -95,7 +95,7 @@ def restore_render_display(context, old_mode) -> None:
 
 def _set_progress_note(context, text: str) -> None:
     try:
-        settings = getattr(context.scene, "as1_vid_export", None)
+        settings = getattr(context.scene, "locoland_vid_export", None)
         if settings is not None:
             settings.export_progress_note = str(text)[:256]
             settings.last_status = str(text)[:256]
