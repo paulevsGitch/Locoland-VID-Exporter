@@ -1,6 +1,14 @@
 # Locoland VID Exporter
 
-A Blender 5.3+ add-on for exporting sprite resources used by Locoland. The add-on writes a compact `RES ` resource of type `VID ` and supports the two documented sprite layouts below.
+A Blender 5.3+ add-on for exporting sprite resources used by Locoland. The add-on writes a compact **RES** resource of type **VID** and supports the two documented sprite layouts below.
+
+Based on **AS1 VID Exporter** made by **Romalu86**: https://www.moddb.com/games/alien-shooter-expansions/downloads/alien-shooter-zombie-shooter-vid-exporters
+
+**Romalu86 permission:**
+
+<p align="center">
+<img src="permission.png" alt="Описание" width="75%">
+</p>
 
 ## Installation
 
@@ -8,6 +16,12 @@ A Blender 5.3+ add-on for exporting sprite resources used by Locoland. The add-o
 2. Choose **Install from Disk** and select `Locoland_VID_Exporter_v1.1.0.zip`.
 3. Enable **Locoland VID Exporter**.
 4. Open the 3D View sidebar with `N` and select the **Locoland VID** tab.
+
+**Blender UI:**
+
+<p align="center">
+<img src="usage.png" alt="Описание" width="75%">
+</p>
 
 ## Export workflow
 
