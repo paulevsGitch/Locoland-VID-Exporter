@@ -189,13 +189,16 @@ class LocolandVID_OT_reset_light:
     def execute(self, context):
         settings = context.scene.locoland_vid_export
         try:
-            from .scene_setup import DEFAULT_SUN_SETTINGS, apply_locoland_lighting, remember_locoland_rig_sync_snapshot
-            settings["_locoland_rig_syncing"] = True
+            from .scene_setup import (
+                DEFAULT_SUN_SETTINGS, apply_locoland_lighting,
+                remember_locoland_rig_sync_snapshot, set_locoland_rig_sync_active,
+            )
+            set_locoland_rig_sync_active(context.scene, True)
             try:
                 for name, value in DEFAULT_SUN_SETTINGS.items():
                     setattr(settings, name, value)
             finally:
-                settings["_locoland_rig_syncing"] = False
+                set_locoland_rig_sync_active(context.scene, False)
             apply_locoland_lighting(context)
             remember_locoland_rig_sync_snapshot(context.scene)
             _append_log(settings, "Sun reset to Locoland defaults: Strength 5, white, direction (-0.49, -0.35, 0.80), Angle 2.5°")
@@ -217,13 +220,16 @@ class LocolandVID_OT_reset_camera:
     def execute(self, context):
         settings = context.scene.locoland_vid_export
         try:
-            from .scene_setup import DEFAULT_CAMERA_SETTINGS, apply_locoland_camera_rig, apply_camera_background, remember_locoland_rig_sync_snapshot
-            settings["_locoland_rig_syncing"] = True
+            from .scene_setup import (
+                DEFAULT_CAMERA_SETTINGS, apply_locoland_camera_rig, apply_camera_background,
+                remember_locoland_rig_sync_snapshot, set_locoland_rig_sync_active,
+            )
+            set_locoland_rig_sync_active(context.scene, True)
             try:
                 for name, value in DEFAULT_CAMERA_SETTINGS.items():
                     setattr(settings, name, value)
             finally:
-                settings["_locoland_rig_syncing"] = False
+                set_locoland_rig_sync_active(context.scene, False)
             info = apply_locoland_camera_rig(context)
             remember_locoland_rig_sync_snapshot(context.scene)
             apply_camera_background(context, getattr(settings, "camera_background_image", None))

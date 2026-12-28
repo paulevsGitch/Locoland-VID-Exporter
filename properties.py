@@ -83,7 +83,8 @@ def register_rig_sync():
             if settings is None:
                 return
             try:
-                if bool(settings.export_busy) or bool(settings.get("_locoland_rig_syncing", False)):
+                from .scene_setup import is_locoland_rig_sync_active
+                if bool(settings.export_busy) or is_locoland_rig_sync_active(scene):
                     return
             except Exception:
                 if bool(getattr(settings, "export_busy", False)):
@@ -103,6 +104,16 @@ def register_rig_sync():
     try:
         from .scene_setup import scene_has_locoland_rig, remember_locoland_rig_sync_snapshot
         for scene in bpy.data.scenes:
+            settings = getattr(scene, "locoland_vid_export", None)
+            if settings is not None:
+                # Older builds stored the re-entry guard as a persistent custom
+                # property. A saved True value could disable all future updates;
+                # the current build uses an in-memory per-scene lock instead.
+                try:
+                    if "_locoland_rig_syncing" in settings:
+                        del settings["_locoland_rig_syncing"]
+                except Exception:
+                    pass
             if scene_has_locoland_rig(scene):
                 remember_locoland_rig_sync_snapshot(scene)
     except Exception as exc:
@@ -203,49 +214,94 @@ def register_props():
             except Exception:
                 pass
 
-    def _is_rig_syncing(self):
+    def _rig_context_for_settings(self, context):
+        """Resolve the Scene that owns this PropertyGroup, not a stale UI context."""
+        scene = None
         try:
-            return bool(self.get("_locoland_rig_syncing", False))
+            owner = getattr(self, "id_data", None)
+            if owner is not None and hasattr(owner, "render") and hasattr(owner, "collection"):
+                scene = owner
+        except Exception:
+            scene = None
+        if scene is None:
+            scene = getattr(context, "scene", None) if context is not None else None
+        if scene is None:
+            return None
+
+        if context is not None and getattr(context, "scene", None) == scene and getattr(context, "view_layer", None) is not None:
+            return context
+
+        # Update callbacks can be invoked from contexts without an active area or
+        # with a different scene. Rig application only needs the owning scene and
+        # one of its view layers, so build a minimal deterministic context.
+        try:
+            view_layer = getattr(scene.view_layers, "active", None)
+            if view_layer is None and len(scene.view_layers):
+                view_layer = scene.view_layers[0]
+            if view_layer is None:
+                import bpy
+                if bpy.context.scene == scene:
+                    view_layer = bpy.context.view_layer
+            if view_layer is None:
+                raise RuntimeError("The scene has no available view layer")
+            from types import SimpleNamespace
+            return SimpleNamespace(scene=scene, view_layer=view_layer)
+        except Exception as exc:
+            from .diagnostics import log_script_exception
+            log_script_exception("Resolve scene for camera/light settings synchronization", exc, self)
+            return None
+
+    def _is_rig_syncing(self, scene=None):
+        try:
+            from .scene_setup import is_locoland_rig_sync_active
+            owner = scene or getattr(self, "id_data", None)
+            return is_locoland_rig_sync_active(owner)
         except Exception:
             return False
 
     def _on_camera_setting_changed(self, context):
-        """Apply edited camera settings immediately to the Locoland camera rig."""
-        if context is None or not getattr(context, "scene", None) or self._is_rig_syncing():
+        """Apply edited camera settings immediately to the owning scene's rig."""
+        rig_context = _rig_context_for_settings(self, context)
+        if rig_context is None or _is_rig_syncing(self, rig_context.scene):
             return
         try:
             from .scene_setup import scene_has_locoland_rig, apply_locoland_camera_rig, remember_locoland_rig_sync_snapshot
-            if not scene_has_locoland_rig(context.scene):
+            if not scene_has_locoland_rig(rig_context.scene):
                 return
-            self["_locoland_rig_syncing"] = True
-            apply_locoland_camera_rig(context)
-            remember_locoland_rig_sync_snapshot(context.scene)
+            from .scene_setup import set_locoland_rig_sync_active
+            set_locoland_rig_sync_active(rig_context.scene, True)
+            apply_locoland_camera_rig(rig_context)
+            remember_locoland_rig_sync_snapshot(rig_context.scene)
         except Exception as exc:
             from .diagnostics import log_script_exception
             log_script_exception("Camera settings to rig synchronization", exc, self)
         finally:
             try:
-                self["_locoland_rig_syncing"] = False
+                from .scene_setup import set_locoland_rig_sync_active
+                set_locoland_rig_sync_active(rig_context.scene, False)
             except Exception:
                 pass
 
     def _on_lighting_setting_changed(self, context):
-        """Apply edited Sun settings immediately to the Locoland light rig."""
-        if context is None or not getattr(context, "scene", None) or self._is_rig_syncing():
+        """Apply edited Sun settings immediately to the owning scene's rig."""
+        rig_context = _rig_context_for_settings(self, context)
+        if rig_context is None or _is_rig_syncing(self, rig_context.scene):
             return
         try:
             from .scene_setup import scene_has_locoland_rig, apply_locoland_lighting, remember_locoland_rig_sync_snapshot
-            if not scene_has_locoland_rig(context.scene):
+            if not scene_has_locoland_rig(rig_context.scene):
                 return
-            self["_locoland_rig_syncing"] = True
-            apply_locoland_lighting(context)
-            remember_locoland_rig_sync_snapshot(context.scene)
+            from .scene_setup import set_locoland_rig_sync_active
+            set_locoland_rig_sync_active(rig_context.scene, True)
+            apply_locoland_lighting(rig_context)
+            remember_locoland_rig_sync_snapshot(rig_context.scene)
         except Exception as exc:
             from .diagnostics import log_script_exception
             log_script_exception("Light settings to rig synchronization", exc, self)
         finally:
             try:
-                self["_locoland_rig_syncing"] = False
+                from .scene_setup import set_locoland_rig_sync_active
+                set_locoland_rig_sync_active(rig_context.scene, False)
             except Exception:
                 pass
 

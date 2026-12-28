@@ -49,6 +49,7 @@ MAX_TEMPLATE_CLIP_START = 0.01
 MAX_TEMPLATE_CLIP_END = 500.0
 LOCOLAND_CAMERA_ORTHO_SCALE = 5.0
 _RIG_SYNC_SIGNATURES = {}
+_RIG_SYNC_ACTIVE_SCENES = set()
 
 RENDERABLE_MODEL_TYPES = {"MESH", "CURVE", "SURFACE", "META", "FONT"}
 
@@ -77,11 +78,57 @@ def _collection_tree_contains(root, target) -> bool:
         return False
 
 
+def _iter_scene_collections(scene):
+    """Yield every collection linked below the scene root, without duplicates."""
+    seen = set()
+    stack = [getattr(scene, "collection", None)]
+    while stack:
+        collection = stack.pop()
+        if collection is None:
+            continue
+        try:
+            pointer = int(collection.as_pointer())
+        except Exception:
+            pointer = id(collection)
+        if pointer in seen:
+            continue
+        seen.add(pointer)
+        yield collection
+        try:
+            stack.extend(list(collection.children))
+        except Exception:
+            pass
+
+
+def _find_scene_collection(scene, name):
+    """Find an exactly named collection that is actually linked to *scene*."""
+    return next((collection for collection in _iter_scene_collections(scene)
+                 if getattr(collection, "name", None) == name), None)
+
+
+def _find_scene_object(scene, name, *, expected_type=None):
+    """Find a rig object by name in this scene, never in another scene."""
+    objects = getattr(scene, "objects", None)
+    obj = None
+    try:
+        obj = objects.get(name)
+    except Exception:
+        try:
+            obj = next((candidate for candidate in objects if candidate.name == name), None)
+        except Exception:
+            obj = None
+    if obj is not None and expected_type and getattr(obj, "type", None) != expected_type:
+        obj = None
+    return obj
+
+
 def scene_has_locoland_rig(scene) -> bool:
-    """Check setup state by the rig collection actually linked in this scene."""
-    import bpy
-    rig = bpy.data.collections.get(RIG_COLLECTION_NAME)
-    return bool(rig is not None and _collection_tree_contains(scene.collection, rig))
+    """Check setup state by a Locoland (or legacy) rig linked into this scene."""
+    if scene is None:
+        return False
+    names = {RIG_COLLECTION_NAME, LEGACY_RIG_COLLECTION_NAME}
+    return any(getattr(collection, "name", None) in names
+               for collection in _iter_scene_collections(scene))
 
 
 def _ensure_collection(context, name="Locoland Export"):
@@ -279,7 +326,7 @@ def setup_locoland_scene(context) -> dict:
         raise
 
 
-def get_camera_pivot(*, create_missing: bool = False, collection=None):
+def get_camera_pivot(*, create_missing: bool = False, collection=None, scene=None):
     """Return the camera-rotation Empty, migrating the legacy name if needed.
 
     A legacy object named ``DummyCameraLight`` is reused only when it is a
@@ -288,19 +335,19 @@ def get_camera_pivot(*, create_missing: bool = False, collection=None):
     """
     import bpy
 
-    pivot = bpy.data.objects.get(CAMERA_PIVOT_NAME)
+    pivot = _find_scene_object(scene, CAMERA_PIVOT_NAME, expected_type="EMPTY") if scene is not None else bpy.data.objects.get(CAMERA_PIVOT_NAME)
     if pivot is not None and getattr(pivot, "type", None) != "EMPTY":
         # Avoid creating a new duplicate on every call when a user object
         # happens to occupy the preferred name.
         pivot = next(
-            (obj for obj in bpy.data.objects
+            (obj for obj in (scene.objects if scene is not None else bpy.data.objects)
              if obj.name.startswith(CAMERA_PIVOT_NAME + ".")
              and getattr(obj, "type", None) == "EMPTY"),
             None,
         )
 
     if pivot is None:
-        legacy = bpy.data.objects.get(LEGACY_CAMERA_PIVOT_NAME)
+        legacy = _find_scene_object(scene, LEGACY_CAMERA_PIVOT_NAME, expected_type="EMPTY") if scene is not None else bpy.data.objects.get(LEGACY_CAMERA_PIVOT_NAME)
         if legacy is not None and getattr(legacy, "type", None) == "EMPTY":
             legacy.name = CAMERA_PIVOT_NAME
             pivot = legacy
@@ -329,7 +376,7 @@ def apply_locoland_camera_rig(context, *, create_missing: bool = True) -> dict:
     cfg = camera_config_from_settings(settings)
     rig_col = _ensure_collection(context, RIG_COLLECTION_NAME)
 
-    pivot = get_camera_pivot(create_missing=create_missing, collection=rig_col)
+    pivot = get_camera_pivot(create_missing=create_missing, collection=rig_col, scene=scene)
     if pivot is None:
         raise RuntimeError("Locoland camera pivot not found")
     pivot.parent = None
@@ -341,7 +388,7 @@ def apply_locoland_camera_rig(context, *, create_missing: bool = True) -> dict:
     pivot.rotation_euler = cfg["pivot_rotation"]
     pivot.scale = (1.0, 1.0, 1.0)
 
-    target = bpy.data.objects.get("Camera (Game) render.Target")
+    target = _find_scene_object(scene, "Camera (Game) render.Target")
     if target is None and create_missing:
         target = bpy.data.objects.new("Camera (Game) render.Target", None)
         target.empty_display_type = "PLAIN_AXES"
@@ -355,7 +402,7 @@ def apply_locoland_camera_rig(context, *, create_missing: bool = True) -> dict:
     target.rotation_euler = (0.0, 0.0, 0.0)
     target.scale = (1.0, 1.0, 1.0)
 
-    cam = bpy.data.objects.get("Camera (Game) render")
+    cam = _find_scene_object(scene, "Camera (Game) render")
     if cam is None and create_missing:
         cam_data = bpy.data.cameras.new("Camera (Game) render")
         cam = bpy.data.objects.new("Camera (Game) render", cam_data)
@@ -610,7 +657,7 @@ def _ensure_sun_object(context, collection):
     """Create or repair the single Locoland Sun object in the export rig."""
     import bpy
 
-    sun = bpy.data.objects.get(SUN_LIGHT_NAME)
+    sun = _find_scene_object(context.scene, SUN_LIGHT_NAME)
     if sun is not None and (
         getattr(sun, "type", None) != "LIGHT"
         or getattr(getattr(sun, "data", None), "type", None) != "SUN"
@@ -664,7 +711,7 @@ def apply_locoland_lighting(context):
     settings = getattr(scene, "locoland_vid_export", None)
     _migrate_legacy_sun_angle(settings)
     collection = _ensure_collection(context, RIG_COLLECTION_NAME)
-    pivot = get_camera_pivot(create_missing=True, collection=collection)
+    pivot = get_camera_pivot(create_missing=True, collection=collection, scene=scene)
     if pivot is None:
         raise RuntimeError("Locoland camera pivot could not be created")
 
@@ -720,13 +767,29 @@ def _scene_sync_key(scene) -> int:
         return id(scene)
 
 
+def set_locoland_rig_sync_active(scene, active: bool) -> None:
+    """Set a transient, non-persistent synchronization guard for one scene."""
+    if scene is None:
+        return
+    key = _scene_sync_key(scene)
+    if active:
+        _RIG_SYNC_ACTIVE_SCENES.add(key)
+    else:
+        _RIG_SYNC_ACTIVE_SCENES.discard(key)
+
+
+def is_locoland_rig_sync_active(scene) -> bool:
+    """Return whether the add-on is currently mirroring settings and rig state."""
+    return scene is not None and _scene_sync_key(scene) in _RIG_SYNC_ACTIVE_SCENES
+
+
 def _locoland_rig_sync_signature(scene):
     """Return the exposed camera/Sun rig values used to detect manual edits."""
     import bpy
-    pivot = bpy.data.objects.get(CAMERA_PIVOT_NAME)
-    camera = bpy.data.objects.get("Camera (Game) render")
-    target = bpy.data.objects.get("Camera (Game) render.Target")
-    sun = bpy.data.objects.get(SUN_LIGHT_NAME)
+    pivot = _find_scene_object(scene, CAMERA_PIVOT_NAME)
+    camera = _find_scene_object(scene, "Camera (Game) render")
+    target = _find_scene_object(scene, "Camera (Game) render.Target")
+    sun = _find_scene_object(scene, SUN_LIGHT_NAME)
 
     def vector(value):
         try:
@@ -754,10 +817,61 @@ def _locoland_rig_sync_signature(scene):
     )
 
 
-def remember_locoland_rig_sync_snapshot(scene) -> None:
-    """Record the current rig state after settings-to-scene synchronization."""
+def _camera_settings_sync_signature(scene):
+    settings = getattr(scene, "locoland_vid_export", None)
+    if settings is None:
+        return None
+    names = (
+        "camera_ortho_scale", "camera_distance", "camera_height", "camera_target_z",
+        "camera_shift_x", "camera_shift_y", "camera_yaw_offset_deg",
+    )
+    return tuple(round(float(getattr(settings, name)), 6) for name in names)
+
+
+def _lighting_settings_sync_signature(scene):
+    settings = getattr(scene, "locoland_vid_export", None)
+    if settings is None:
+        return None
+    location = tuple(round(float(value), 6) for value in settings.lighting_direct_location)
+    target = tuple(round(float(value), 6) for value in settings.lighting_direct_target)
+    return (
+        location, target,
+        round(float(settings.lighting_direct_energy), 6),
+        round(float(settings.lighting_direct_angle), 6),
+        bool(settings.lighting_direct_shadow),
+    )
+
+
+def _make_scene_sync_context(scene):
+    """Build the minimal context required by rig appliers for a known scene."""
+    from types import SimpleNamespace
+    view_layer = None
     try:
-        _RIG_SYNC_SIGNATURES[_scene_sync_key(scene)] = _locoland_rig_sync_signature(scene)
+        view_layer = getattr(scene.view_layers, "active", None)
+        if view_layer is None and len(scene.view_layers):
+            view_layer = scene.view_layers[0]
+    except Exception:
+        pass
+    if view_layer is None:
+        try:
+            import bpy
+            if bpy.context.scene == scene:
+                view_layer = bpy.context.view_layer
+        except Exception:
+            pass
+    if view_layer is None:
+        raise RuntimeError(f"No active view layer is available for scene '{getattr(scene, 'name', '<unnamed>')}'")
+    return SimpleNamespace(scene=scene, view_layer=view_layer)
+
+
+def remember_locoland_rig_sync_snapshot(scene) -> None:
+    """Record both sides of the bidirectional camera/Sun synchronization."""
+    try:
+        _RIG_SYNC_SIGNATURES[_scene_sync_key(scene)] = {
+            "rig": _locoland_rig_sync_signature(scene),
+            "camera_settings": _camera_settings_sync_signature(scene),
+            "lighting_settings": _lighting_settings_sync_signature(scene),
+        }
     except Exception:
         pass
 
@@ -766,46 +880,86 @@ def forget_locoland_rig_sync_snapshot(scene=None) -> None:
     """Clear one or all snapshots when the add-on is unregistered."""
     if scene is None:
         _RIG_SYNC_SIGNATURES.clear()
+        _RIG_SYNC_ACTIVE_SCENES.clear()
     else:
-        _RIG_SYNC_SIGNATURES.pop(_scene_sync_key(scene), None)
+        key = _scene_sync_key(scene)
+        _RIG_SYNC_SIGNATURES.pop(key, None)
+        _RIG_SYNC_ACTIVE_SCENES.discard(key)
 
 
 def sync_locoland_settings_from_rig(scene) -> bool:
-    """Mirror manual camera/Sun object edits back into exporter properties.
+    """Synchronize UI settings and scene rig in both directions.
 
-    The property update callbacks perform the opposite direction. A signature
-    prevents dependency-graph updates caused by the add-on itself from looping.
+    Property update callbacks provide immediate feedback. This depsgraph fallback
+    also detects settings edits by signature, so synchronization remains reliable
+    when Blender invokes an update callback with a missing/stale context. Manual
+    object edits are mirrored back into the PropertyGroup when only the rig side
+    changed since the previous snapshot.
     """
     import bpy
     settings = getattr(scene, "locoland_vid_export", None)
     if settings is None or not scene_has_locoland_rig(scene):
         return False
     try:
-        if bool(settings.export_busy) or bool(settings.get("_locoland_rig_syncing", False)):
+        if bool(settings.export_busy) or is_locoland_rig_sync_active(scene):
             return False
     except Exception:
         if bool(getattr(settings, "export_busy", False)):
             return False
 
     key = _scene_sync_key(scene)
-    signature = _locoland_rig_sync_signature(scene)
+    rig_signature = _locoland_rig_sync_signature(scene)
+    camera_settings_signature = _camera_settings_sync_signature(scene)
+    lighting_settings_signature = _lighting_settings_sync_signature(scene)
     previous = _RIG_SYNC_SIGNATURES.get(key)
     if previous is None:
-        _RIG_SYNC_SIGNATURES[key] = signature
-        return False
-    if signature == previous:
+        remember_locoland_rig_sync_snapshot(scene)
         return False
 
-    pivot = bpy.data.objects.get(CAMERA_PIVOT_NAME)
-    camera = bpy.data.objects.get("Camera (Game) render")
-    target = bpy.data.objects.get("Camera (Game) render.Target")
-    sun = bpy.data.objects.get(SUN_LIGHT_NAME)
+    # Migrate the tuple format used by the earlier v1.2.0 synchronization.
+    if not isinstance(previous, dict):
+        previous = {
+            "rig": previous,
+            "camera_settings": camera_settings_signature,
+            "lighting_settings": lighting_settings_signature,
+        }
+        _RIG_SYNC_SIGNATURES[key] = previous
+
+    camera_settings_changed = camera_settings_signature != previous.get("camera_settings")
+    lighting_settings_changed = lighting_settings_signature != previous.get("lighting_settings")
+    rig_changed = rig_signature != previous.get("rig")
+
+    # Settings changes have priority when both sides changed during the same
+    # Blender update cycle; this is the expected path for panel interaction.
+    if camera_settings_changed or lighting_settings_changed:
+        try:
+            set_locoland_rig_sync_active(scene, True)
+            sync_context = _make_scene_sync_context(scene)
+            if camera_settings_changed:
+                apply_locoland_camera_rig(sync_context)
+            if lighting_settings_changed:
+                apply_locoland_lighting(sync_context)
+        except Exception as exc:
+            from .diagnostics import log_script_exception
+            log_script_exception("Exporter settings to camera/light rig synchronization", exc, settings)
+        finally:
+            set_locoland_rig_sync_active(scene, False)
+        remember_locoland_rig_sync_snapshot(scene)
+        return True
+
+    if not rig_changed:
+        return False
+
+    pivot = _find_scene_object(scene, CAMERA_PIVOT_NAME)
+    camera = _find_scene_object(scene, "Camera (Game) render")
+    target = _find_scene_object(scene, "Camera (Game) render.Target")
+    sun = _find_scene_object(scene, SUN_LIGHT_NAME)
     if camera is None or pivot is None or target is None or sun is None:
-        _RIG_SYNC_SIGNATURES[key] = signature
+        remember_locoland_rig_sync_snapshot(scene)
         return False
 
     try:
-        settings["_locoland_rig_syncing"] = True
+        set_locoland_rig_sync_active(scene, True)
         # Camera object transforms are local to LocolandCameraPivot.
         settings.camera_height = float(camera.location.z)
         settings.camera_distance = max(0.01, -float(camera.location.y))
@@ -815,9 +969,7 @@ def sync_locoland_settings_from_rig(scene) -> bool:
         settings.camera_shift_y = float(camera.data.shift_y)
         settings.camera_yaw_offset_deg = math.degrees(float(pivot.rotation_euler.z))
 
-        # Mirror Sun placement and point its target along the edited local -Z
-        # direction. Preserve the previous aim distance because the UI has a
-        # point, while Blender's Sun object stores only a direction.
+        # Preserve the configured aim distance; a Sun stores a direction only.
         old_location = tuple(float(v) for v in settings.lighting_direct_location)
         old_target = tuple(float(v) for v in settings.lighting_direct_target)
         old_distance = math.sqrt(sum((a - b) ** 2 for a, b in zip(old_location, old_target)))
@@ -834,15 +986,13 @@ def sync_locoland_settings_from_rig(scene) -> bool:
         settings.lighting_direct_energy = float(sun.data.energy)
         settings.lighting_direct_angle = float(sun.data.angle)
         settings.lighting_direct_shadow = bool(sun.data.use_shadow)
+    except Exception as exc:
+        from .diagnostics import log_script_exception
+        log_script_exception("Camera/light rig to exporter settings synchronization", exc, settings)
     finally:
-        try:
-            settings["_locoland_rig_syncing"] = False
-        except Exception:
-            pass
+        set_locoland_rig_sync_active(scene, False)
 
-    # Updating settings triggers the callbacks, but their guard suppresses a
-    # write-back. Save the final signature after RNA propagation has completed.
-    _RIG_SYNC_SIGNATURES[key] = _locoland_rig_sync_signature(scene)
+    remember_locoland_rig_sync_snapshot(scene)
     return True
 
 
