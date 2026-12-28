@@ -1,24 +1,19 @@
 # SPDX-License-Identifier: MIT
 from __future__ import annotations
 
-import os
 import time
 
 
 def visual_render_enabled(context) -> bool:
+    """Return whether the user explicitly wants Blender's render window shown."""
     try:
         settings = getattr(context.scene, "locoland_vid_export", None)
         if settings is None:
             return False
-        return bool(getattr(settings, "visual_render_window", True))
-    except Exception:
-        return False
-
-
-def _enum_has(obj, prop_name: str, value: str) -> bool:
-    try:
-        prop = obj.bl_rna.properties[prop_name]
-        return value in {item.identifier for item in prop.enum_items}
+        if hasattr(settings, "hide_render_window"):
+            return not bool(settings.hide_render_window)
+        # Compatibility with scenes saved before v1.2.0.
+        return bool(getattr(settings, "visual_render_window", False))
     except Exception:
         return False
 
@@ -38,59 +33,128 @@ def _redraw(context, iterations: int = 1) -> None:
         pass
 
 
-def begin_visual_render(context, label: str = "Render"):
-    """Prepare Blender Render Window / Render View for a render call.
+def _read_render_display_state(context) -> dict:
+    """Snapshot both scene and user-preference render display settings.
 
-    This helper only changes the temporary render display destination.  It does
-    not change render engine, CPU/GPU device, material nodes, color management,
-    writer, ZBuffer or Mesh-Z logic.
-
-    Returns the previous display_mode value, or None if nothing was changed.
+    Blender 5.x uses PreferencesView.render_display_type to decide whether an
+    invoked render opens a separate window.  Scene.render.display_mode is also
+    saved/restored for compatibility with versions and contexts that still use
+    it directly.
     """
-    if not visual_render_enabled(context):
-        return None
-    import bpy
-    scene = context.scene
-    old_mode = None
+    state = {
+        "scene_display_mode": None,
+        "preferences_render_display_type": None,
+    }
     try:
-        old_mode = scene.render.display_mode
-    except Exception:
-        old_mode = None
-    try:
-        preferred = None
-        for mode in ("WINDOW", "SCREEN", "AREA"):
-            if _enum_has(scene.render, "display_mode", mode):
-                preferred = mode
-                break
-        if preferred is not None:
-            scene.render.display_mode = preferred
+        render = context.scene.render
+        if hasattr(render, "display_mode"):
+            state["scene_display_mode"] = str(render.display_mode)
     except Exception:
         pass
     try:
-        settings = getattr(scene, "locoland_vid_export", None)
+        view = context.preferences.view
+        if hasattr(view, "render_display_type"):
+            state["preferences_render_display_type"] = str(view.render_display_type)
+    except Exception:
+        pass
+    return state
+
+
+def _set_render_display_mode(context, mode: str) -> None:
+    """Set all available Blender render display controls to the same mode."""
+    try:
+        render = context.scene.render
+        if hasattr(render, "display_mode"):
+            render.display_mode = mode
+    except Exception:
+        pass
+    try:
+        view = context.preferences.view
+        if hasattr(view, "render_display_type"):
+            view.render_display_type = mode
+    except Exception:
+        pass
+
+
+def begin_visual_render(context, label: str = "Render"):
+    """Prepare Blender's render display before an invoked render.
+
+    In Blender 5.x ``preferences.view.render_display_type`` is the decisive
+    setting for opening a render window.  The old implementation only changed
+    ``scene.render.display_mode``; INVOKE_DEFAULT continued to use the user's
+    global WINDOW preference and opened a separate window anyway.
+
+    Both values are changed temporarily and returned as a snapshot so callers
+    can restore the user's exact settings after each frame, including on error
+    or cancellation.
+    """
+    import bpy
+
+    old_state = _read_render_display_state(context)
+    try:
+        if visual_render_enabled(context):
+            preferred = "WINDOW"
+            # Keep the legacy scene setting in sync when it supports WINDOW.
+            _set_render_display_mode(context, preferred)
+        else:
+            # NONE means Keep User Interface: no separate Render Window.
+            _set_render_display_mode(context, "NONE")
+    except Exception as exc:
+        try:
+            from ..diagnostics import log_script_exception
+            log_script_exception("Render display mode setup", exc)
+        except Exception:
+            print(f"[Locoland VID Exporter] Failed to set render display mode: {exc}", flush=True)
+
+    try:
+        settings = getattr(context.scene, "locoland_vid_export", None)
         if settings is not None:
             settings.export_progress_note = f"Rendering: {label}"[:256]
             settings.last_status = f"Rendering: {label}"[:256]
     except Exception:
         pass
-    try:
-        bpy.ops.render.view_show("INVOKE_DEFAULT")
-    except Exception:
+
+    if visual_render_enabled(context):
         try:
-            bpy.ops.render.view_show()
+            bpy.ops.render.view_show("INVOKE_DEFAULT")
+        except Exception:
+            try:
+                bpy.ops.render.view_show()
+            except Exception:
+                pass
+    _redraw(context, 2)
+    return old_state
+
+
+def restore_render_display(context, old_state) -> None:
+    """Restore the scene and global render-display preferences exactly."""
+    if old_state is None:
+        return
+
+    # Accept the previous v1.2.0 string token for defensive compatibility.
+    if isinstance(old_state, str):
+        try:
+            context.scene.render.display_mode = old_state
         except Exception:
             pass
-    _redraw(context, 2)
-    return old_mode
-
-
-def restore_render_display(context, old_mode) -> None:
-    if old_mode is None:
         return
-    try:
-        context.scene.render.display_mode = old_mode
-    except Exception:
-        pass
+
+    if not isinstance(old_state, dict):
+        return
+
+    scene_mode = old_state.get("scene_display_mode")
+    if scene_mode is not None:
+        try:
+            context.scene.render.display_mode = scene_mode
+        except Exception:
+            pass
+
+    preference_mode = old_state.get("preferences_render_display_type")
+    if preference_mode is not None:
+        try:
+            context.preferences.view.render_display_type = preference_mode
+        except Exception:
+            pass
 
 
 def _set_progress_note(context, text: str) -> None:

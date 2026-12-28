@@ -2,6 +2,15 @@
 
 All notable changes to Locoland VID Exporter are documented here. The version in `__init__.py` is the single source of truth for build archives, Git tags, and GitHub release titles.
 
+## 1.2.0
+
+- Camera background reference images now use Frame Method `Crop`.
+- Camera and Sun settings synchronize automatically in both directions. Manual camera/light synchronization buttons were removed; Reset buttons remain.
+- Added `Hide Render Window`, enabled by default.
+- Consolidated color, Position and final VID staging output into one temporary directory beside the selected VID file per export. The directory is removed on success, failure and cancellation.
+- Animation frames that Blender unexpectedly cancels are retried up to two additional times (three attempts total). Each attempt receives unique intermediate filenames and a short increasing delay; export stops after three failed attempts.
+- Added detailed Blender console diagnostics for script-side errors, including the operation, Blender/Python versions and complete traceback.
+
 ## 1.1.0
 
 - Added **Setup Scene** as the first action in the add-on. It creates the standard camera and lighting rig, switches the active 3D View to Camera View when possible, and applies the required Cycles, sampling, denoising, Film, color-management, filter-size, and World settings.

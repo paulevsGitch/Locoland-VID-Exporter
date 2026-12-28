@@ -48,6 +48,7 @@ MAX_TEMPLATE_PIVOT_LOCATION = (0.0, 0.0, 0.0)
 MAX_TEMPLATE_CLIP_START = 0.01
 MAX_TEMPLATE_CLIP_END = 500.0
 LOCOLAND_CAMERA_ORTHO_SCALE = 5.0
+_RIG_SYNC_SIGNATURES = {}
 
 RENDERABLE_MODEL_TYPES = {"MESH", "CURVE", "SURFACE", "META", "FONT"}
 
@@ -375,6 +376,7 @@ def apply_locoland_camera_rig(context, *, create_missing: bool = True) -> dict:
     cam.data.clip_end = MAX_TEMPLATE_CLIP_END
     scene.camera = cam
     context.view_layer.update()
+    remember_locoland_rig_sync_snapshot(scene)
     return {
         "profile": "CUSTOM",
         "label": cfg.get("label", "Max2011 Camera"),
@@ -561,7 +563,7 @@ def apply_camera_background(context, image=None):
     managed.show_background_image = True
     managed.show_on_foreground = False
     try:
-        managed.frame_method = "FIT"
+        managed.frame_method = "CROP"
     except Exception:
         pass
     managed.show_expanded = False
@@ -629,22 +631,6 @@ def _ensure_sun_object(context, collection):
     else:
         _link_to_collection(sun, collection)
     return sun
-
-
-def sync_locoland_sun_shadows(settings, context=None) -> None:
-    """Mirror the single UI shadow checkbox to the existing Sun datablock."""
-    if context is None:
-        return
-    try:
-        import bpy
-        sun = bpy.data.objects.get(SUN_LIGHT_NAME)
-        light_data = getattr(sun, "data", None) if sun is not None else None
-        if light_data is not None and getattr(light_data, "type", None) == "SUN":
-            light_data.use_shadow = bool(getattr(settings, "lighting_direct_shadow", True))
-    except Exception:
-        # The checkbox remains stored in the scene settings and is applied by
-        # Update Light the next time the rig is created or refreshed.
-        pass
 
 
 def _migrate_legacy_sun_angle(settings) -> None:
@@ -723,7 +709,141 @@ def apply_locoland_lighting(context):
     light_data.use_shadow = bool(getattr(settings, "lighting_direct_shadow", True))
 
     context.view_layer.update()
+    remember_locoland_rig_sync_snapshot(scene)
     return {SUN_LIGHT_NAME: sun}
+
+
+def _scene_sync_key(scene) -> int:
+    try:
+        return int(scene.as_pointer())
+    except Exception:
+        return id(scene)
+
+
+def _locoland_rig_sync_signature(scene):
+    """Return the exposed camera/Sun rig values used to detect manual edits."""
+    import bpy
+    pivot = bpy.data.objects.get(CAMERA_PIVOT_NAME)
+    camera = bpy.data.objects.get("Camera (Game) render")
+    target = bpy.data.objects.get("Camera (Game) render.Target")
+    sun = bpy.data.objects.get(SUN_LIGHT_NAME)
+
+    def vector(value):
+        try:
+            return tuple(round(float(component), 6) for component in value)
+        except Exception:
+            return ()
+
+    camera_data = getattr(camera, "data", None) if camera else None
+    sun_data = getattr(sun, "data", None) if sun else None
+    return (
+        vector(getattr(pivot, "location", ())),
+        vector(getattr(pivot, "rotation_euler", ())),
+        vector(getattr(pivot, "scale", ())),
+        vector(getattr(camera, "location", ())),
+        vector(getattr(camera, "rotation_euler", ())),
+        round(float(getattr(camera_data, "ortho_scale", 0.0)), 6) if camera_data else None,
+        round(float(getattr(camera_data, "shift_x", 0.0)), 6) if camera_data else None,
+        round(float(getattr(camera_data, "shift_y", 0.0)), 6) if camera_data else None,
+        vector(getattr(target, "location", ())),
+        vector(getattr(sun, "location", ())),
+        vector(getattr(sun, "rotation_euler", ())),
+        round(float(getattr(sun_data, "energy", 0.0)), 6) if sun_data else None,
+        round(float(getattr(sun_data, "angle", 0.0)), 6) if sun_data else None,
+        bool(getattr(sun_data, "use_shadow", False)) if sun_data else None,
+    )
+
+
+def remember_locoland_rig_sync_snapshot(scene) -> None:
+    """Record the current rig state after settings-to-scene synchronization."""
+    try:
+        _RIG_SYNC_SIGNATURES[_scene_sync_key(scene)] = _locoland_rig_sync_signature(scene)
+    except Exception:
+        pass
+
+
+def forget_locoland_rig_sync_snapshot(scene=None) -> None:
+    """Clear one or all snapshots when the add-on is unregistered."""
+    if scene is None:
+        _RIG_SYNC_SIGNATURES.clear()
+    else:
+        _RIG_SYNC_SIGNATURES.pop(_scene_sync_key(scene), None)
+
+
+def sync_locoland_settings_from_rig(scene) -> bool:
+    """Mirror manual camera/Sun object edits back into exporter properties.
+
+    The property update callbacks perform the opposite direction. A signature
+    prevents dependency-graph updates caused by the add-on itself from looping.
+    """
+    import bpy
+    settings = getattr(scene, "locoland_vid_export", None)
+    if settings is None or not scene_has_locoland_rig(scene):
+        return False
+    try:
+        if bool(settings.export_busy) or bool(settings.get("_locoland_rig_syncing", False)):
+            return False
+    except Exception:
+        if bool(getattr(settings, "export_busy", False)):
+            return False
+
+    key = _scene_sync_key(scene)
+    signature = _locoland_rig_sync_signature(scene)
+    previous = _RIG_SYNC_SIGNATURES.get(key)
+    if previous is None:
+        _RIG_SYNC_SIGNATURES[key] = signature
+        return False
+    if signature == previous:
+        return False
+
+    pivot = bpy.data.objects.get(CAMERA_PIVOT_NAME)
+    camera = bpy.data.objects.get("Camera (Game) render")
+    target = bpy.data.objects.get("Camera (Game) render.Target")
+    sun = bpy.data.objects.get(SUN_LIGHT_NAME)
+    if camera is None or pivot is None or target is None or sun is None:
+        _RIG_SYNC_SIGNATURES[key] = signature
+        return False
+
+    try:
+        settings["_locoland_rig_syncing"] = True
+        # Camera object transforms are local to LocolandCameraPivot.
+        settings.camera_height = float(camera.location.z)
+        settings.camera_distance = max(0.01, -float(camera.location.y))
+        settings.camera_target_z = float(target.location.z)
+        settings.camera_ortho_scale = max(0.01, float(camera.data.ortho_scale))
+        settings.camera_shift_x = float(camera.data.shift_x)
+        settings.camera_shift_y = float(camera.data.shift_y)
+        settings.camera_yaw_offset_deg = math.degrees(float(pivot.rotation_euler.z))
+
+        # Mirror Sun placement and point its target along the edited local -Z
+        # direction. Preserve the previous aim distance because the UI has a
+        # point, while Blender's Sun object stores only a direction.
+        old_location = tuple(float(v) for v in settings.lighting_direct_location)
+        old_target = tuple(float(v) for v in settings.lighting_direct_target)
+        old_distance = math.sqrt(sum((a - b) ** 2 for a, b in zip(old_location, old_target)))
+        if old_distance < 1.0e-5:
+            old_distance = 1.0
+        from mathutils import Vector
+        direction = sun.rotation_euler.to_matrix() @ Vector((0.0, 0.0, -1.0))
+        if direction.length > 1.0e-8:
+            direction.normalize()
+        sun_location = Vector(tuple(float(v) for v in sun.location))
+        sun_target = sun_location + direction * old_distance
+        settings.lighting_direct_location = tuple(sun_location)
+        settings.lighting_direct_target = tuple(sun_target)
+        settings.lighting_direct_energy = float(sun.data.energy)
+        settings.lighting_direct_angle = float(sun.data.angle)
+        settings.lighting_direct_shadow = bool(sun.data.use_shadow)
+    finally:
+        try:
+            settings["_locoland_rig_syncing"] = False
+        except Exception:
+            pass
+
+    # Updating settings triggers the callbacks, but their guard suppresses a
+    # write-back. Save the final signature after RNA propagation has completed.
+    _RIG_SYNC_SIGNATURES[key] = _locoland_rig_sync_signature(scene)
+    return True
 
 
 def _object_and_descendants(obj):

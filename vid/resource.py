@@ -53,45 +53,58 @@ class ResFile:
             body += section.build(pad_to_even=index < len(self.sections) - 1)
         return b"RES " + struct.pack("<I", len(body)) + bytes(body)
 
-    def write(self, path: str) -> None:
-        """Atomically write a VID using a temporary directory beside the target.
+    def write(self, path: str, *, temp_dir: str | None = None) -> None:
+        """Atomically write a VID using the export's working directory.
 
-        The temporary directory is removed after the write, leaving only the
-        finished resource at the selected output path.
+        When ``temp_dir`` is supplied, the final staging file is created inside
+        the exporter's already-created per-export directory. This avoids making
+        a second temporary directory for the final resource write.
         """
         data = self.build()
         physical = os.path.abspath(path)
         directory = os.path.dirname(physical) or "."
         os.makedirs(directory, exist_ok=True)
 
-        try:
-            with tempfile.TemporaryDirectory(prefix=".locoland_vid_", dir=directory) as temp_dir:
-                temp_path = os.path.join(temp_dir, os.path.basename(physical) + ".tmp")
-                try:
-                    with open(temp_path, "wb") as stream:
-                        stream.write(data)
-                        stream.flush()
-                        try:
-                            os.fsync(stream.fileno())
-                        except OSError:
-                            pass
-                except PermissionError as exc:
-                    raise PermissionError(
-                        f"Cannot write temporary VID data in the selected output folder: {directory}"
-                    ) from exc
+        owns_temp_dir = not bool(temp_dir)
+        if owns_temp_dir:
+            temp_context = tempfile.TemporaryDirectory(prefix=".locoland_vid_", dir=directory)
+            working_dir = temp_context.__enter__()
+        else:
+            working_dir = os.path.abspath(str(temp_dir))
+            os.makedirs(working_dir, exist_ok=True)
+            temp_context = None
 
-                if os.path.exists(physical):
+        temp_path = ""
+        try:
+            fd, temp_path = tempfile.mkstemp(
+                prefix="locoland_vid_", suffix=".tmp", dir=working_dir
+            )
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(data)
+                    stream.flush()
                     try:
-                        os.chmod(physical, 0o666)
+                        os.fsync(stream.fileno())
                     except OSError:
                         pass
+            except PermissionError as exc:
+                raise PermissionError(
+                    f"Cannot write temporary VID data in the selected output folder: {working_dir}"
+                ) from exc
+
+            if os.path.exists(physical):
                 try:
-                    os.replace(temp_path, physical)
-                except PermissionError as exc:
-                    raise PermissionError(
-                        f"Cannot replace the output VID because it is locked or not writable: {physical}. "
-                        "Close the game/editor and check file permissions."
-                    ) from exc
+                    os.chmod(physical, 0o666)
+                except OSError:
+                    pass
+            try:
+                os.replace(temp_path, physical)
+                temp_path = ""
+            except PermissionError as exc:
+                raise PermissionError(
+                    f"Cannot replace the output VID because it is locked or not writable: {physical}. "
+                    "Close the game/editor and check file permissions."
+                ) from exc
 
             expected_size = len(data)
             actual_size = os.path.getsize(physical) if os.path.exists(physical) else -1
@@ -104,8 +117,14 @@ class ResFile:
                 actual_hash = hashlib.sha256(verify_stream.read()).hexdigest()
             if actual_hash != expected_hash:
                 raise OSError("Output VID write verification failed: bytes differ from the encoded resource")
-        except OSError:
-            raise
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    pass
+            if temp_context is not None:
+                temp_context.__exit__(None, None, None)
 
 
 @dataclass

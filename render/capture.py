@@ -178,6 +178,8 @@ def _render_to_buffer_rgba(
     unpremultiply: bool = True,
     external_exr_dir: str | None = None,
     external_exr_prefix: str | None = None,
+    temp_dir: str | None = None,
+    temp_prefix: str = "color",
 ) -> tuple[int, int, bytearray]:
     """Render to a temporary 32-bit OpenEXR and read its float RGBA buffer.
 
@@ -200,13 +202,16 @@ def _render_to_buffer_rgba(
     old_exr_codec = getattr(image_settings, "exr_codec", None)
     old_use_file_extension = getattr(render, "use_file_extension", None)
     old_display_mode = None
-    tmpdir = tempfile.mkdtemp(prefix="locoland_vid_color_")
+    owns_tmpdir = not bool(temp_dir)
+    tmpdir = tempfile.mkdtemp(prefix="locoland_vid_color_") if owns_tmpdir else os.path.abspath(temp_dir)
+    os.makedirs(tmpdir, exist_ok=True)
+    temp_prefix = os.path.basename(str(temp_prefix or "color")).replace("\\", "_").replace("/", "_")
     loaded_image = None
 
     try:
         # Save a floating-point EXR, not an 8-bit image.  This is the Max-like
         # buffer path; no color-readback PNG or lossy intermediate is involved.
-        render.filepath = os.path.join(tmpdir, "color")
+        render.filepath = os.path.join(tmpdir, temp_prefix)
         image_settings.file_format = "OPEN_EXR"
         image_settings.color_mode = "RGBA"
         image_settings.color_depth = "32"
@@ -222,7 +227,7 @@ def _render_to_buffer_rgba(
             context,
             write_still=True,
             label="color buffer pass",
-            expected_path=os.path.join(tmpdir, "color"),
+            expected_path=os.path.join(tmpdir, temp_prefix),
         )
 
         is_compositor_exr = bool(external_exr_dir and external_exr_prefix)
@@ -235,7 +240,7 @@ def _render_to_buffer_rgba(
             )
             unpremultiply = True
         else:
-            exr_path = _wait_for_color_exr(tmpdir)
+            exr_path = _wait_for_color_exr(tmpdir, prefix=temp_prefix)
         loaded_image = bpy.data.images.load(exr_path, check_existing=False)
         image_width = int(loaded_image.size[0])
         image_height = int(loaded_image.size[1])
@@ -274,15 +279,16 @@ def _render_to_buffer_rgba(
                 render.use_file_extension = old_use_file_extension
         except Exception:
             pass
-        try:
-            for path in glob.glob(os.path.join(tmpdir, "*")):
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
-            os.rmdir(tmpdir)
-        except OSError:
-            pass
+        if owns_tmpdir:
+            try:
+                for path in glob.glob(os.path.join(tmpdir, "*")):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+                os.rmdir(tmpdir)
+            except OSError:
+                pass
 
 def _render_once_rgba(
     context,
@@ -291,6 +297,8 @@ def _render_once_rgba(
     unpremultiply: bool = True,
     external_exr_dir: str | None = None,
     external_exr_prefix: str | None = None,
+    temp_dir: str | None = None,
+    temp_prefix: str = "color",
 ) -> tuple[int, int, bytearray]:
     """Render through the active Blender engine or read an existing Render Result."""
     if do_render:
@@ -299,6 +307,8 @@ def _render_once_rgba(
             unpremultiply=unpremultiply,
             external_exr_dir=external_exr_dir,
             external_exr_prefix=external_exr_prefix,
+            temp_dir=temp_dir,
+            temp_prefix=temp_prefix,
         )
     return _render_result_rgba(context, unpremultiply=unpremultiply)
 
@@ -310,6 +320,8 @@ def render_current_rgba(
     unpremultiply: bool = True,
     external_exr_dir: str | None = None,
     external_exr_prefix: str | None = None,
+    temp_dir: str | None = None,
+    temp_prefix: str = "color",
 ) -> tuple[int, int, bytearray]:
     """Return RGBA bytes, optionally reading a compositor premultiplied EXR."""
     return _render_once_rgba(
@@ -318,6 +330,8 @@ def render_current_rgba(
         unpremultiply=unpremultiply,
         external_exr_dir=external_exr_dir,
         external_exr_prefix=external_exr_prefix,
+        temp_dir=temp_dir,
+        temp_prefix=temp_prefix,
     )
 
 
@@ -333,6 +347,8 @@ def begin_render_capture_async(
     unpremultiply: bool = True,
     external_exr_dir: str | None = None,
     external_exr_prefix: str | None = None,
+    temp_dir: str | None = None,
+    temp_prefix: str = "color",
 ) -> dict:
     """Start one EXR-backed render without blocking Blender's event loop.
 
@@ -345,13 +361,18 @@ def begin_render_capture_async(
     scene = context.scene
     render = scene.render
     image_settings = render.image_settings
-    tmpdir = tempfile.mkdtemp(prefix="locoland_vid_color_")
-    state = {"done": False, "cancelled": False, "started": False}
+    owns_tmpdir = not bool(temp_dir)
+    tmpdir = tempfile.mkdtemp(prefix="locoland_vid_color_") if owns_tmpdir else os.path.abspath(temp_dir)
+    os.makedirs(tmpdir, exist_ok=True)
+    temp_prefix = os.path.basename(str(temp_prefix or "color")).replace("\\", "_").replace("/", "_")
+    state = {"done": False, "cancelled": False, "started": False, "cancel_requested": False}
     session = {
         "scene": scene,
         "render": render,
         "image_settings": image_settings,
         "tmpdir": tmpdir,
+        "owns_tmpdir": owns_tmpdir,
+        "temp_prefix": temp_prefix,
         "state": state,
         "handlers": [],
         "loaded_image": None,
@@ -379,7 +400,7 @@ def begin_render_capture_async(
         state["cancelled"] = True
 
     try:
-        render.filepath = os.path.join(tmpdir, "color")
+        render.filepath = os.path.join(tmpdir, temp_prefix)
         image_settings.file_format = "OPEN_EXR"
         image_settings.color_mode = "RGBA"
         image_settings.color_depth = "32"
@@ -467,7 +488,7 @@ def _cleanup_async_render_session(context, session: dict) -> None:
             pass
 
     tmpdir = session.get("tmpdir")
-    if tmpdir:
+    if tmpdir and session.get("owns_tmpdir", True):
         try:
             for path in glob.glob(os.path.join(tmpdir, "*")):
                 try:
@@ -500,7 +521,10 @@ def finish_render_capture_async(context, session: dict) -> tuple[int, int, bytea
                 external_dir, timeout=10.0, prefix=external_prefix
             )
         else:
-            exr_path = _wait_for_color_exr(session["tmpdir"], timeout=10.0)
+            exr_path = _wait_for_color_exr(
+                session["tmpdir"], timeout=10.0,
+                prefix=session.get("temp_prefix", "color"),
+            )
         image = bpy.data.images.load(exr_path, check_existing=False)
         session["loaded_image"] = image
         image_width = int(image.size[0])

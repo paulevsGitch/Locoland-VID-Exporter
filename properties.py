@@ -3,6 +3,17 @@
 
 
 _FPS_SYNC_HANDLER = None
+_RIG_SYNC_HANDLER = None
+
+
+def _log_property_exception(operation, exception, settings=None):
+    """Print property-update failures with the full Blender/Python traceback."""
+    try:
+        from .diagnostics import log_script_exception
+        log_script_exception(operation, exception, settings)
+    except Exception:
+        # Diagnostics must never replace the original property-update exception.
+        pass
 
 
 def register_fps_sync():
@@ -33,8 +44,8 @@ def register_fps_sync():
                 settings["_fps_syncing"] = True
                 settings.frame_speed = frame_ms
                 settings["_fps_last_signature"] = signature
-            except Exception:
-                pass
+            except Exception as exc:
+                _log_property_exception("Blender FPS to VID Frame Speed synchronization", exc, settings)
             finally:
                 try:
                     settings["_fps_syncing"] = False
@@ -59,6 +70,62 @@ def unregister_fps_sync():
         pass
 
 
+def register_rig_sync():
+    """Register the bidirectional camera/Sun rig synchronization handler."""
+    global _RIG_SYNC_HANDLER
+    import bpy
+    from bpy.app.handlers import persistent
+
+    if _RIG_SYNC_HANDLER is None:
+        @persistent
+        def _handler(scene, depsgraph):
+            settings = getattr(scene, "locoland_vid_export", None)
+            if settings is None:
+                return
+            try:
+                if bool(settings.export_busy) or bool(settings.get("_locoland_rig_syncing", False)):
+                    return
+            except Exception:
+                if bool(getattr(settings, "export_busy", False)):
+                    return
+            try:
+                from .scene_setup import sync_locoland_settings_from_rig
+                sync_locoland_settings_from_rig(scene)
+            except Exception as exc:
+                from .diagnostics import log_script_exception
+                log_script_exception("Bidirectional camera/light rig synchronization", exc, settings)
+
+        _RIG_SYNC_HANDLER = _handler
+
+    handlers = bpy.app.handlers.depsgraph_update_post
+    if _RIG_SYNC_HANDLER not in handlers:
+        handlers.append(_RIG_SYNC_HANDLER)
+    try:
+        from .scene_setup import scene_has_locoland_rig, remember_locoland_rig_sync_snapshot
+        for scene in bpy.data.scenes:
+            if scene_has_locoland_rig(scene):
+                remember_locoland_rig_sync_snapshot(scene)
+    except Exception as exc:
+        from .diagnostics import log_script_exception
+        log_script_exception("Initialize camera/light rig synchronization", exc)
+
+
+def unregister_rig_sync():
+    """Unregister the camera/Sun synchronization handler and its snapshots."""
+    global _RIG_SYNC_HANDLER
+    try:
+        import bpy
+        if _RIG_SYNC_HANDLER in bpy.app.handlers.depsgraph_update_post:
+            bpy.app.handlers.depsgraph_update_post.remove(_RIG_SYNC_HANDLER)
+    except Exception:
+        pass
+    try:
+        from .scene_setup import forget_locoland_rig_sync_snapshot
+        forget_locoland_rig_sync_snapshot()
+    except Exception:
+        pass
+
+
 def register_props():
     import bpy
     import math
@@ -73,26 +140,42 @@ def register_props():
         context.scene.render.resolution_percentage = 100
 
     def _on_size_preset_changed(self, context):
-        if self.render_size_preset != "CUSTOM":
-            w, h = self.render_size_preset.split("x", 1)
-            self.render_width = int(w)
-            self.render_height = int(h)
-        _apply_render_size(self, context)
+        try:
+            if self.render_size_preset != "CUSTOM":
+                w, h = self.render_size_preset.split("x", 1)
+                self.render_width = int(w)
+                self.render_height = int(h)
+            _apply_render_size(self, context)
+        except Exception as exc:
+            _log_property_exception("Render size preset update", exc, self)
+            raise
 
     def _on_render_size_changed(self, context):
-        if self.render_size_preset != "CUSTOM":
-            expected = self.render_size_preset.split("x", 1)
-            if int(expected[0]) != int(self.render_width) or int(expected[1]) != int(self.render_height):
-                self.render_size_preset = "CUSTOM"
-        _apply_render_size(self, context)
+        try:
+            if self.render_size_preset != "CUSTOM":
+                expected = self.render_size_preset.split("x", 1)
+                if int(expected[0]) != int(self.render_width) or int(expected[1]) != int(self.render_height):
+                    self.render_size_preset = "CUSTOM"
+            _apply_render_size(self, context)
+        except Exception as exc:
+            _log_property_exception("Render resolution update", exc, self)
+            raise
 
     def _on_mesh_changed(self, context):
         """Keep output resolution aligned with the selected Locoland shape hint."""
-        _apply_render_size(self, context)
+        try:
+            _apply_render_size(self, context)
+        except Exception as exc:
+            _log_property_exception("Shape hint resolution update", exc, self)
+            raise
 
     def _on_pf_changed(self, context):
         """Apply the render size when a fixed palette profile is selected."""
-        _apply_render_size(self, context)
+        try:
+            _apply_render_size(self, context)
+        except Exception as exc:
+            _log_property_exception("Pixel format resolution update", exc, self)
+            raise
 
     def _on_framespeed_changed(self, context):
         """Keep Blender FPS and the VID millisecond frame duration in sync."""
@@ -112,23 +195,59 @@ def register_props():
             # conventional integer FPS value in Blender's render settings.
             context.scene.render.fps_base = (fps * ms) / 1000.0
             self["_fps_last_signature"] = f"{float(context.scene.render.fps):.6f}|{float(context.scene.render.fps_base):.6f}"
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_property_exception("VID Frame Speed to Blender FPS synchronization", exc, self)
         finally:
             try:
                 self["_fps_syncing"] = False
             except Exception:
                 pass
 
-    def _on_lighting_shadow_changed(self, context):
-        """Keep the checkbox synchronized with the existing Sun light."""
-        if context is None:
+    def _is_rig_syncing(self):
+        try:
+            return bool(self.get("_locoland_rig_syncing", False))
+        except Exception:
+            return False
+
+    def _on_camera_setting_changed(self, context):
+        """Apply edited camera settings immediately to the Locoland camera rig."""
+        if context is None or not getattr(context, "scene", None) or self._is_rig_syncing():
             return
         try:
-            from .scene_setup import sync_locoland_sun_shadows
-            sync_locoland_sun_shadows(self, context)
-        except Exception:
-            pass
+            from .scene_setup import scene_has_locoland_rig, apply_locoland_camera_rig, remember_locoland_rig_sync_snapshot
+            if not scene_has_locoland_rig(context.scene):
+                return
+            self["_locoland_rig_syncing"] = True
+            apply_locoland_camera_rig(context)
+            remember_locoland_rig_sync_snapshot(context.scene)
+        except Exception as exc:
+            from .diagnostics import log_script_exception
+            log_script_exception("Camera settings to rig synchronization", exc, self)
+        finally:
+            try:
+                self["_locoland_rig_syncing"] = False
+            except Exception:
+                pass
+
+    def _on_lighting_setting_changed(self, context):
+        """Apply edited Sun settings immediately to the Locoland light rig."""
+        if context is None or not getattr(context, "scene", None) or self._is_rig_syncing():
+            return
+        try:
+            from .scene_setup import scene_has_locoland_rig, apply_locoland_lighting, remember_locoland_rig_sync_snapshot
+            if not scene_has_locoland_rig(context.scene):
+                return
+            self["_locoland_rig_syncing"] = True
+            apply_locoland_lighting(context)
+            remember_locoland_rig_sync_snapshot(context.scene)
+        except Exception as exc:
+            from .diagnostics import log_script_exception
+            log_script_exception("Light settings to rig synchronization", exc, self)
+        finally:
+            try:
+                self["_locoland_rig_syncing"] = False
+            except Exception:
+                pass
 
     def _on_camera_background_image_changed(self, context):
         """Update the viewport-only native camera reference image when its image is changed."""
@@ -138,6 +257,8 @@ def register_props():
             from .scene_setup import apply_camera_background
             apply_camera_background(context, self.camera_background_image)
         except Exception as exc:
+            from .diagnostics import log_script_exception
+            log_script_exception("Camera background image update", exc, self)
             try:
                 self.last_status = f"Background image: {exc}"[:512]
             except Exception:
@@ -183,15 +304,22 @@ def register_props():
         render_height: IntProperty(name="Height", default=120, min=1, max=4096, update=_on_render_size_changed)
         output_path: StringProperty(name="Output VID", default="", subtype="FILE_PATH", description="Required. Choose the target .vid file before export; no implicit render_temp.vid fallback is used.")
         render_before_export: BoolProperty(name="Render before export", default=True)
-        visual_render_window: BoolProperty(name="Blender Render Window", default=False, description="Optional Blender render window. Disabled by default because Blender can still look unresponsive during heavy frames.")
+        hide_render_window: BoolProperty(
+            name="Hide Render Window", default=True,
+            description="Hide Blender's separate render window. Turn this off to display it; showing the window adds UI overhead.",
+        )
+        visual_render_window: BoolProperty(
+            name="Legacy Render Window Visibility", default=False, options={"HIDDEN"},
+            description="Compatibility field from older releases; the v1.2.0 UI uses Hide Render Window.",
+        )
         animation_overwrite_output: BoolProperty(name="Overwrite Output VID", default=True, description="Replace the selected output VID after the complete animation has rendered")
-        camera_ortho_scale: FloatProperty(name="Zoom", default=5.0, min=0.01, max=1000.0, soft_min=1.0, soft_max=10.0, description="Orthographic scale. Smaller value zooms in and increases projected sprite size")
-        camera_distance: FloatProperty(name="Distance", default=64.9448, min=0.01, max=1000.0, soft_min=1.0, soft_max=20.0, description="Camera local distance from target along -Y")
-        camera_height: FloatProperty(name="Height", default=76.0406, min=-1000.0, max=1000.0, soft_min=0.0, soft_max=20.0, description="Camera local height. Higher values show more top/isometric view")
-        camera_target_z: FloatProperty(name="Target Z", default=0.0, min=-1000.0, max=1000.0, soft_min=-2.0, soft_max=5.0, description="Camera target height inside the Locoland camera pivot")
-        camera_shift_x: FloatProperty(name="Frame X", default=0.0, min=-2.0, max=2.0, soft_min=-0.25, soft_max=0.25, description="Camera frame horizontal anchor. Use only for matching original Max/VidViewer sprite placement without moving the model")
-        camera_shift_y: FloatProperty(name="Frame Y", default=0.0, min=-2.0, max=2.0, soft_min=-0.25, soft_max=0.25, description="Camera frame vertical anchor. Use only for matching original Max/VidViewer sprite placement without moving the model")
-        camera_yaw_offset_deg: FloatProperty(name="Yaw Offset", default=0.0, min=-360.0, max=360.0, soft_min=-45.0, soft_max=45.0, description="Base camera-pivot Z rotation in degrees before direction macros rotate it")
+        camera_ortho_scale: FloatProperty(name="Zoom", default=5.0, min=0.01, max=1000.0, soft_min=1.0, soft_max=10.0, description="Orthographic scale. Smaller value zooms in and increases projected sprite size", update=_on_camera_setting_changed)
+        camera_distance: FloatProperty(name="Distance", default=64.9448, min=0.01, max=1000.0, soft_min=1.0, soft_max=20.0, description="Camera local distance from target along -Y", update=_on_camera_setting_changed)
+        camera_height: FloatProperty(name="Height", default=76.0406, min=-1000.0, max=1000.0, soft_min=0.0, soft_max=20.0, description="Camera local height. Higher values show more top/isometric view", update=_on_camera_setting_changed)
+        camera_target_z: FloatProperty(name="Target Z", default=0.0, min=-1000.0, max=1000.0, soft_min=-2.0, soft_max=5.0, description="Camera target height inside the Locoland camera pivot", update=_on_camera_setting_changed)
+        camera_shift_x: FloatProperty(name="Frame X", default=0.0, min=-2.0, max=2.0, soft_min=-0.25, soft_max=0.25, description="Camera frame horizontal anchor. Use only for matching original Max/VidViewer sprite placement without moving the model", update=_on_camera_setting_changed)
+        camera_shift_y: FloatProperty(name="Frame Y", default=0.0, min=-2.0, max=2.0, soft_min=-0.25, soft_max=0.25, description="Camera frame vertical anchor. Use only for matching original Max/VidViewer sprite placement without moving the model", update=_on_camera_setting_changed)
+        camera_yaw_offset_deg: FloatProperty(name="Yaw Offset", default=0.0, min=-360.0, max=360.0, soft_min=-45.0, soft_max=45.0, description="Base camera-pivot Z rotation in degrees before direction macros rotate it", update=_on_camera_setting_changed)
         camera_background_image: PointerProperty(
             name="Background Image", type=bpy.types.Image,
             description="Viewport-only camera reference image (not rendered); opaque and scaled by image height / render height",
@@ -212,26 +340,30 @@ def register_props():
         lighting_direct_location: FloatVectorProperty(
             name="Position", size=3, default=(-0.49, -0.35, 0.80), subtype="XYZ",
             description="Sun position in camera-pivot local coordinates",
+            update=_on_lighting_setting_changed,
         )
         lighting_direct_target: FloatVectorProperty(
             name="Aim At", size=3, default=(0.0, 0.0, 0.0), subtype="XYZ",
             description="Point the Sun aims at in camera-pivot local coordinates",
+            update=_on_lighting_setting_changed,
         )
         lighting_direct_energy: FloatProperty(
             name="Strength", default=5.0, min=0.0, max=20.0,
             soft_min=0.0, soft_max=8.0,
             description="Energy of the single Locoland Sun light",
+            update=_on_lighting_setting_changed,
         )
         lighting_direct_angle: FloatProperty(
             name="Angle", default=math.radians(2.5), min=0.0, max=math.pi,
             soft_min=0.0, soft_max=math.radians(20.0), subtype="ANGLE",
             unit="ROTATION", precision=1,
             description="Sun angular size in degrees; larger values produce softer shadows",
+            update=_on_lighting_setting_changed,
         )
         lighting_direct_shadow: BoolProperty(
             name="Shadows", default=True,
             description="Enable or disable shadows on the Locoland Sun light",
-            update=_on_lighting_shadow_changed,
+            update=_on_lighting_setting_changed,
         )
 
 
@@ -260,10 +392,20 @@ def register_props():
     legacy_pointer_key = "as1_vid_export"
     for scene in getattr(bpy.data, "scenes", []):
         try:
+            current = scene.locoland_vid_export
+            # Older releases exposed the inverse "Render Window" toggle. Keep
+            # its saved choice when upgrading to the v1.2.0 "Hide Render Window"
+            # checkbox; new/unsaved scenes retain the new default (enabled).
+            try:
+                saved_keys = set(current.keys())
+                if "hide_render_window" not in saved_keys and "visual_render_window" in saved_keys:
+                    current.hide_render_window = not bool(current.get("visual_render_window", False))
+            except Exception as migration_exc:
+                _log_property_exception("Render-window preference migration", migration_exc, current)
+
             legacy = scene.get(legacy_pointer_key)
             if not legacy:
                 continue
-            current = scene.locoland_vid_export
             for key in legacy.keys():
                 if hasattr(current, key):
                     value = legacy[key]
@@ -274,6 +416,11 @@ def register_props():
                             setattr(current, key, value[:])
                         except Exception:
                             pass
+            try:
+                if "hide_render_window" not in legacy.keys() and "visual_render_window" in legacy.keys():
+                    current.hide_render_window = not bool(legacy.get("visual_render_window", False))
+            except Exception as migration_exc:
+                _log_property_exception("Legacy render-window preference migration", migration_exc, current)
             # Promote untouched pre-Locoland defaults to the current developer
             # defaults, while preserving any user-customized values.
             old_location = tuple(float(v) for v in getattr(current, "lighting_direct_location", ()))

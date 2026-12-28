@@ -64,6 +64,7 @@ class LocolandVID_PT_exporter:
             "locoland.render_animation", text="Animation", icon="RENDER_ANIMATION"
         )
         controls.prop(settings, "frame_speed", text="Frame Speed (ms)")
+        controls.prop(settings, "hide_render_window", text="Hide Render Window")
 
         progress_row = controls.row(align=True)
         progress_row.label(text="Progress", icon="TIME")
@@ -102,7 +103,6 @@ class LocolandVID_PT_exporter:
         controls.separator(factor=1.1)
         row = controls.row(align=True)
         row.label(text="Camera", icon="CAMERA_DATA")
-        row.operator("locoland.apply_camera", text="Apply", icon="CHECKMARK")
         row.operator("locoland.reset_camera", text="Reset", icon="LOOP_BACK")
         row.operator("locoland.center_object_to_scene", text="Center", icon="EMPTY_AXIS")
         row = controls.row(align=True)
@@ -120,7 +120,6 @@ class LocolandVID_PT_exporter:
         controls.separator(factor=1.1)
         light_header = controls.row(align=True)
         light_header.label(text="Sun Light", icon="LIGHT_SUN")
-        light_header.operator("locoland.update_light", text="Update Light", icon="FILE_REFRESH")
         light_header.operator("locoland.reset_light", text="Reset", icon="LOOP_BACK")
 
         heading = controls.row(align=True)

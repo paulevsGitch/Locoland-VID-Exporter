@@ -147,13 +147,14 @@ def _head_type(profile: str) -> int:
 def write_locoland_vid(path: str, settings,
                   rgba_frames: Iterable[bytes | bytearray | Iterable[tuple[int, int, int, int]]],
                   width: int, height: int,
-                  zword_frames: Iterable[bytes | bytearray] | None = None) -> VidBuildResult:
+                  zword_frames: Iterable[bytes | bytearray] | None = None,
+                  *, temp_dir: str | None = None) -> VidBuildResult:
     """Create a Locoland VID containing HEAD, PAL and DATA only.
 
     Palettes are shared across all frames so colors remain stable throughout an
     animation. No validation reports, image previews, or sidecar files are
-    generated. ResFile writes the finished resource atomically using a private
-    temporary directory next to the selected output path.
+    generated. When supplied, ``temp_dir`` is reused for the atomic staging file,
+    keeping the entire export inside one temporary directory.
     """
     width, height = int(width), int(height)
     if width <= 0 or height <= 0 or width > 4096 or height > 4096:
@@ -224,7 +225,7 @@ def write_locoland_vid(path: str, settings,
     output_path = os.path.abspath(os.path.expanduser(path))
     if not output_path.lower().endswith(".vid"):
         output_path += ".vid"
-    resource.write(output_path)
+    resource.write(output_path, temp_dir=temp_dir)
 
     description = "Object with Z" if include_z else "Transparent Object"
     return VidBuildResult(

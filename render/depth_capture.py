@@ -425,7 +425,12 @@ def _position_exr_pixels_top_to_bottom(image, width: int, height: int) -> list[f
     return out
 
 
-def begin_position_pass_capture(context) -> dict:
+def begin_position_pass_capture(
+    context,
+    *,
+    temp_dir: str | None = None,
+    token: str | None = None,
+) -> dict:
     """Attach a temporary Position output to the upcoming color render.
 
     The Position pass is written in the *same render* used for color. This avoids
@@ -438,13 +443,17 @@ def begin_position_pass_capture(context) -> dict:
     if scene.camera is None:
         raise RuntimeError("No active camera for VID-Z Position capture")
 
-    tmpdir = tempfile.mkdtemp(prefix="locoland_vid_position_")
+    owns_tmpdir = not bool(temp_dir)
+    tmpdir = tempfile.mkdtemp(prefix="locoland_vid_position_") if owns_tmpdir else os.path.abspath(temp_dir)
+    os.makedirs(tmpdir, exist_ok=True)
+    safe_token = "".join(ch if ch.isalnum() or ch in "_-" else "_" for ch in str(token or "capture"))
     session = {
         "scene": scene,
         "view_layer": view_layer,
         "tmpdir": tmpdir,
-        "prefix": "position_",
-        "color_prefix": "premultiplied_color_",
+        "owns_tmpdir": owns_tmpdir,
+        "prefix": f"position_{safe_token}_",
+        "color_prefix": f"premultiplied_color_{safe_token}_",
         "cleaned": False,
         "image": None,
         "tree": None,
@@ -665,7 +674,8 @@ def _cleanup_position_pass_capture(session: dict) -> None:
             except Exception:
                 pass
 
-    shutil.rmtree(session.get("tmpdir", ""), ignore_errors=True)
+    if session.get("owns_tmpdir", True):
+        shutil.rmtree(session.get("tmpdir", ""), ignore_errors=True)
     try:
         if view_layer is not None:
             view_layer.update()
