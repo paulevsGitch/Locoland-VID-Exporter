@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.4.0
+
+- Added the **Silhouette** shadow mode. It renders cast shadows, traces outer and inner contours, and resolves 3D VID points using ray casting toward a dedicated shadow light. Each boundary point uses the highest valid source-surface hit, with missed samples recovered only from neighbouring pixels within the same shadow mask.
+- Added a dedicated Silhouette shadow light based on an independent copy of the configured `Locoland Sun`. The copy preserves the original light transform, parent, parent inverse, and rig orientation, while using independent light data with a 2-degree angular size and shadows enabled. The standard diffuse Sun remains unchanged.
+- Added an isolated Silhouette shadow pass with a temporary frame width equal to twice its height. Original vertical camera framing is preserved, and pixel coordinates are remapped to the original VID frame. Temporary camera, render, world, visibility, and lighting changes are restored after the pass, and the temporary light is removed.
+- Isolated Silhouette lighting from color rendering. Final diffuse/color passes continue to use the lighting configured in the plug-in panel. The dedicated light is created only for the shadow pass, and other scene lights are hidden only temporarily.
+- Added mode-aware shadow previews for **Alpha-Based**, **Shadow Volume**, and **Silhouette**. Preview generation runs the selected mode's VID shadow-point pipeline and displays the resulting game-projected ground contour in the viewport. Previews are limited to the current frame and can be created, updated, or removed manually.
+- Applied OpenLocoland's ground-projection transform `(x + 0.35z, y - 0.7z)` to Silhouette contour processing and previews. Original unprojected 3D outline points are retained in VID files for the game to project when constructing shadow volumes.
+- Reworked Silhouette mask extraction to detect dark pixels on a white diffuse ground with a black, zero-strength World. Cycles diffuse and reflective bounce and denoising are disabled during the shadow-only pass to prevent ambient illumination and denoising from filling or smearing shadow regions. The configured 2-degree Sun angular size is retained to provide slightly softened shadows. Geometry Nodes shadow casters remain supported, and separate shadow components and inner contours are preserved without artificial mask dilation.
+- Smoothed Silhouette contours using 2-pixel boundary sampling and 2.5-pixel contour simplification in the game-projection plane. Separate islands and holes are connected using deterministic, non-crossing bridges that respect existing contours and previously selected connections. The preview uses the same sampling and simplification settings.
+- Changed the default VID shadow mode to **Alpha-Based** for new settings, the **Object with Z** preset, and legacy scenes without an explicitly saved mode. Existing explicit user selections are preserved.
+- Made alpha visibility settings preset-specific and consistent across palette generation, pixel quantization, Position/Depth capture, and Alpha-Based shadow masks. **Object with Z** uses an alpha cutoff of 127 (pass threshold 0.5), while **Transparent Object** uses a cutoff of 0 (pass threshold 0.0). Inline height generation remains disabled for Transparent Object.
+- Fixed model centering under rotated or scaled parents by applying the same world-space translation to each top-level transform root while preserving assembled part offsets.
+
 ## 1.3.0
 
 - Added VID shadow point generation with X/Y/Z coordinate support and a limit of 255 points per frame.

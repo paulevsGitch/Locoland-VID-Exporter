@@ -23,7 +23,9 @@ def _object_tree(root):
     return result
 
 
-def capture_shadowcaster_buffers(context, shadowcaster, *, temp_dir=None, token="shadowcaster"):
+def capture_shadowcaster_buffers(
+    context, shadowcaster, *, temp_dir=None, token="shadowcaster", alpha_threshold=8
+):
     """Render only the selected shadowcaster object tree and return RGBA/Position buffers."""
     from .capture import render_current_rgba
     from .depth_capture import (
@@ -67,7 +69,7 @@ def capture_shadowcaster_buffers(context, shadowcaster, *, temp_dir=None, token=
             temp_dir=temp_dir,
             temp_prefix=f"shadowcaster_{token}",
         )
-        if not _visible_alpha(rgba):
+        if not _visible_alpha(rgba, threshold=int(alpha_threshold)):
             cancel_position_pass_capture(position_session)
             position_session = None
             return width, height, rgba, bytes(width * height * 2), []

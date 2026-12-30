@@ -10,6 +10,11 @@ import tempfile
 from dataclasses import dataclass, field
 
 from .display import begin_visual_render, restore_render_display, render_with_ui_feedback
+from ..vid.constants import (
+    VID_ALPHA_THRESHOLD_BYTE,
+    alpha_threshold_for_settings,
+    alpha_threshold_pass_value,
+)
 
 
 @dataclass
@@ -26,6 +31,8 @@ class ZCaptureResult:
     min_z_word: int = 0
     max_z_word: int = 0
     method: str = "cycles-world-position-pass"
+    world_z_values: list[float] = field(default_factory=list)
+    valid_samples: bytearray = field(default_factory=bytearray)
 
 
 def _pack_zword_from_depth(depth_pixels: float) -> int:
@@ -44,7 +51,11 @@ def _pack_zword_from_depth(depth_pixels: float) -> int:
     return max(1, min(65535, raw_word))
 
 
-def _source_alpha_visible(source_rgba: bytes | bytearray | None, pixel_index: int, threshold: int = 8) -> bool:
+def _source_alpha_visible(
+    source_rgba: bytes | bytearray | None,
+    pixel_index: int,
+    threshold: int = VID_ALPHA_THRESHOLD_BYTE,
+) -> bool:
     """Mask data passes to pixels visible in the final color render."""
     if source_rgba is None:
         return True
@@ -470,6 +481,7 @@ def begin_position_pass_capture(
     *,
     temp_dir: str | None = None,
     token: str | None = None,
+    alpha_threshold: int | None = None,
 ) -> dict:
     """Attach a temporary Position output to the upcoming color render.
 
@@ -480,6 +492,11 @@ def begin_position_pass_capture(
 
     scene = context.scene
     view_layer = context.view_layer
+    if alpha_threshold is None:
+        alpha_threshold = alpha_threshold_for_settings(
+            getattr(scene, "locoland_vid_export", None)
+        )
+    alpha_threshold = max(0, min(255, int(alpha_threshold)))
     if scene.camera is None:
         raise RuntimeError("No active camera for VID-Z Position capture")
 
@@ -509,17 +526,16 @@ def begin_position_pass_capture(
         "old_pass_position": getattr(view_layer, "use_pass_position", None),
         "old_pass_z": getattr(view_layer, "use_pass_z", None),
         "old_alpha_threshold": getattr(view_layer, "pass_alpha_threshold", None),
+        "alpha_threshold_byte": alpha_threshold,
         "old_use_compositing": getattr(scene.render, "use_compositing", None),
     }
 
     try:
         view_layer.use_pass_position = True
         view_layer.use_pass_z = True
-        # Position/Depth are non-antialiased data passes. Use a low, non-zero
-        # threshold so partially transparent foliage layers still contribute,
-        # while fully transparent texels in leaf cards are skipped. The final
-        # shadow mask is intersected with Combined alpha separately.
-        view_layer.pass_alpha_threshold = 1.0 / 255.0
+        # Match the selected export preset exactly: Object with Z is cutout
+        # (>127), while Transparent Object preserves every non-zero alpha (>0).
+        view_layer.pass_alpha_threshold = alpha_threshold_pass_value(alpha_threshold)
         scene.render.use_compositing = True
         try:
             view_layer.update()
@@ -767,7 +783,12 @@ def finish_position_pass_capture(
 
         visible = bytearray(width * height)
         for index in range(width * height):
-            if _source_alpha_visible(source_rgba, index):
+            if _source_alpha_visible(
+                source_rgba, index,
+                int(session.get("alpha_threshold_byte", alpha_threshold_for_settings(
+                    getattr(scene, "locoland_vid_export", None)
+                ))),
+            ):
                 visible[index] = 1
         if not any(visible):
             raise RuntimeError("The rendered sprite has no visible pixels for VID-Z capture")
@@ -896,6 +917,11 @@ def finish_position_pass_capture(
             min_z_word=min_word if written else 0,
             max_z_word=max_word if written else 0,
             method="cycles-world-position-and-depth-pass-validated-shadow-mask",
+            world_z_values=[
+                float(world_z_values[index]) if valid_samples[index] else float("nan")
+                for index in range(width * height)
+            ],
+            valid_samples=bytearray(valid_samples),
         )
     finally:
         _cleanup_position_pass_capture(session)

@@ -5,10 +5,13 @@ from __future__ import annotations
 from array import array
 from dataclasses import dataclass
 import math
+from .constants import VID_ALPHA_THRESHOLD_BYTE
 
 
-ALPHA_THRESHOLD = 8
+ALPHA_THRESHOLD = VID_ALPHA_THRESHOLD_BYTE
 MAX_SHADOW_POINTS = 255
+GROUND_PROJECTION_X = 0.35
+GROUND_PROJECTION_Y = -0.70
 SMALL_HOLE_AREA = 8
 OUTLINE_SAMPLE_STEP = 3
 SHADOW_LINE_TOLERANCE = 3.5
@@ -19,6 +22,17 @@ _BACKGROUND_NEIGHBOURS = (
     (-1, 0),            (1, 0),
     (-1, 1),  (0, 1),  (1, 1),
 )
+
+
+def project_vid_point_to_ground(point) -> tuple[float, float]:
+    """Apply OpenLocoland's ground projection to a stored VID ``(x, y, z)`` point."""
+    x, y, z = (float(component) for component in point)
+    if not all(math.isfinite(value) for value in (x, y, z)):
+        raise ValueError("VID shadow point coordinates must be finite")
+    return (
+        x + GROUND_PROJECTION_X * z,
+        y + GROUND_PROJECTION_Y * z,
+    )
 
 
 @dataclass
@@ -97,7 +111,7 @@ def _fill_small_holes(mask: bytearray, width: int, height: int,
 
 
 def _trace_boundary_loops(
-    mask: bytearray, width: int, height: int
+    mask: bytearray, width: int, height: int, *, preserve_orientation: bool = False
 ) -> list[tuple[list[tuple[int, int, int]], int]]:
     """Trace every outer/inner pixel boundary and return boundary pixel centres.
 
@@ -182,11 +196,13 @@ def _trace_boundary_loops(
         if len(pixels) > 1 and pixels[0][:2] == pixels[-1][:2]:
             pixels.pop()
 
-        # All serialized contours use clockwise order, including hole contours.
-        if area2 < 0:
+        # Alpha-Based keeps its historical clockwise-only convention. Silhouette
+        # mode preserves the raster tracer's winding: outer regions clockwise,
+        # inner holes counter-clockwise.
+        if area2 < 0 and not preserve_orientation:
             pixels.reverse()
         if len(pixels) >= 3:
-            loops.append((pixels, abs(area2)))
+            loops.append((pixels, int(area2) if preserve_orientation else abs(area2)))
 
     loops.sort(key=lambda item: item[1], reverse=True)
     return loops
@@ -341,13 +357,15 @@ def _simplify_low_turn_vertices(vertices: list[_Vertex], tolerance: float,
 
 
 def _nearest_bridge(parent: _Contour, child: _Contour) -> tuple[float, int, int]:
-    """Find the shortest 3D bridge between two contours in VID coordinates."""
+    """Find the shortest bridge after applying the game's ground projection."""
     best_distance = float("inf")
     best_parent = 0
     best_child = 0
-    for parent_index, first in enumerate(parent.vertices):
-        for child_index, second in enumerate(child.vertices):
-            distance = math.dist(first.point, second.point)
+    parent_ground = [project_vid_point_to_ground(vertex.point) for vertex in parent.vertices]
+    child_ground = [project_vid_point_to_ground(vertex.point) for vertex in child.vertices]
+    for parent_index, first in enumerate(parent_ground):
+        for child_index, second in enumerate(child_ground):
+            distance = math.dist(first, second)
             if distance < best_distance:
                 best_distance = distance
                 best_parent = parent_index

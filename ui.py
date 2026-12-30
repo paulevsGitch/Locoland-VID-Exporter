@@ -141,18 +141,52 @@ class LocolandVID_PT_exporter:
         shadow_column.label(text="VID Shadow Points", icon="MODIFIER")
         shadow_column.prop(settings, "shadow_mode", text="Mode")
         mode = str(getattr(settings, "shadow_mode", "NONE"))
-        if mode in {"ALPHA_BASED", "SHADOW_VOLUME"}:
+        if mode in {"ALPHA_BASED", "SHADOW_VOLUME", "SILHOUETTE"}:
             shadow_column.prop(settings, "shadowcaster_object", text="Shadowcaster")
             if mode == "ALPHA_BASED":
                 shadow_column.label(
                     text="Rendered separately using Alpha / Position / Depth",
                     icon="RENDER_STILL",
                 )
-            else:
+            elif mode == "SHADOW_VOLUME":
                 shadow_column.label(
                     text="Uses evaluated geometry and instances; simplified Shadowcaster recommended",
                     icon="MESH_DATA",
                 )
+            elif mode == "SILHOUETTE":
+                shadow_column.label(
+                    text="Renders the cast shadow and resolves final 3D VID points",
+                    icon="SHADING_RENDERED",
+                )
+            if mode != "NONE":
+                from .render.silhouette_preview import has_shadow_preview
+                preview_exists = has_shadow_preview(context.scene)
+                preview_row = shadow_column.row(align=True)
+                preview_op = preview_row.operator(
+                    "locoland.shadow_preview",
+                    text="Remove Shadow Preview" if preview_exists else "Build Shadow Preview",
+                    icon="X" if preview_exists else "CURVE_DATA",
+                )
+                preview_op.action = "REMOVE" if preview_exists else "BUILD"
+                if preview_exists:
+                    update_op = preview_row.operator(
+                        "locoland.shadow_preview",
+                        text="Update Shadow Preview",
+                        icon="FILE_REFRESH",
+                    )
+                    update_op.action = "UPDATE"
+                    preview_obj = next(
+                        (obj for obj in context.scene.objects
+                         if bool(obj.get("locoland_vid_shadow_preview", False))),
+                        None,
+                    )
+                    if preview_obj is not None:
+                        preview_frame = int(preview_obj.get("locoland_vid_shadow_preview_frame", -1))
+                        preview_mode = str(preview_obj.get("locoland_vid_shadow_preview_mode", ""))
+                        shadow_column.label(
+                            text=f"Preview: {preview_mode.replace('_', ' ').title()} / frame {preview_frame}",
+                            icon="INFO",
+                        )
 
 
 def make_classes():

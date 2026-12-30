@@ -10,6 +10,7 @@ from typing import Iterable
 from ..export_modes import canonical_export_mode_key
 from .palette import QuantizedImage, build_adaptive_palette_bgra, quantize_rgba
 from .resource import ResFile
+from .constants import alpha_threshold_for_export_mode
 
 
 @dataclass
@@ -78,30 +79,39 @@ def _emit_skip_only(stream: bytearray, skip: int) -> None:
         skip -= count
 
 
+def _normalize_shadow_points(
+    points: Iterable[tuple[int, int, int]] | None,
+) -> list[tuple[int, int, int]]:
+    """Validate and normalize one frame's ordered signed XYZ shadow outline."""
+    normalized: list[tuple[int, int, int]] = []
+    for point in points or ():
+        if len(point) != 3:
+            raise ValueError("Every shadow point must contain x, y, and z")
+        values = tuple(int(value) for value in point)
+        if any(value < -32768 or value > 32767 for value in values):
+            raise ValueError("Shadow point coordinates must fit signed 16-bit values")
+        normalized.append(values)
+        if len(normalized) > 255:
+            raise ValueError("Locoland shadow outlines are limited to 255 points per frame")
+    return normalized
+
+
 def _encode_data_frame(
     image: QuantizedImage,
     zframe: bytes | bytearray | None,
     include_z: bool,
-    shadow_points: Iterable[tuple[int, int, int]] = (),
+    shadow_points: Iterable[tuple[int, int, int]] | None = None,
 ) -> bytes:
     """Encode one DATA frame, including its optional ordered shadow outline.
 
     The frame header stores a signed WORD point count followed by signed
     ``(x, y, z)`` WORD triplets, then the existing ``top`` and ``height`` WORDs.
     The bitmap rows retain the original transparent-skip RLE representation.
+    For Object with Z, each run's little-endian depth words precede palette
+    indices. Every row ends with a zero/zero pair.
     """
     width, height = image.width, image.height
-    points = []
-    for point in shadow_points or ():
-        if len(point) != 3:
-            raise ValueError("Every shadow point must contain x, y, and z")
-        values = tuple(int(value) for value in point)
-        if any(value < -32768 or value > 32767 for value in values):
-            raise ValueError("Shadow point coordinates must fit signed 16-bit values")
-        points.append(values)
-        if len(points) > 255:
-            raise ValueError("Locoland shadow outlines are limited to 255 points per frame")
-
+    points = _normalize_shadow_points(shadow_points)
     raw = bytearray(struct.pack("<h", len(points)))
     for point in points:
         raw.extend(struct.pack("<3h", *point))
@@ -165,7 +175,8 @@ def write_locoland_vid(path: str, settings,
                   rgba_frames: Iterable[bytes | bytearray | Iterable[tuple[int, int, int, int]]],
                   width: int, height: int,
                   zword_frames: Iterable[bytes | bytearray] | None = None,
-                  *, shadow_point_frames: Iterable[Iterable[tuple[int, int, int]]] | None = None,
+                  *,
+                  shadow_point_frames: Iterable[Iterable[tuple[int, int, int]]] | None = None,
                   temp_dir: str | None = None) -> VidBuildResult:
     """Create a Locoland VID containing HEAD, PAL and DATA only.
 
@@ -181,6 +192,7 @@ def write_locoland_vid(path: str, settings,
     profile = canonical_export_mode_key(str(getattr(settings, "export_mode", "")))
     head_type = _head_type(profile)
     include_z = profile == "UNIT_MONSTER_VIDZ"
+    alpha_threshold = alpha_threshold_for_export_mode(profile)
 
     frames = [_rgba_bytes(frame, width, height) for frame in rgba_frames]
     if not frames:
@@ -194,7 +206,14 @@ def write_locoland_vid(path: str, settings,
         if shadow_point_frames is not None else [[] for _ in frames]
     )
     if len(shadowframes) != len(frames):
-        raise ValueError("Shadow point frame count must match the color frame count")
+        raise ValueError(
+            "Shadow point frame count must match the color frame count "
+            f"(got {len(shadowframes)} shadow frames for {len(frames)} color frames)"
+        )
+    # Validate point counts and signed coordinate ranges before palette work or
+    # writing any output so a malformed frame cannot leave a partial VID.
+    shadowframes = [_normalize_shadow_points(frame) for frame in shadowframes]
+
     pixel_count = width * height
     if include_z:
         if len(zframes) != len(frames):
@@ -215,7 +234,8 @@ def write_locoland_vid(path: str, settings,
     # The complete set of output frames is passed into the palette builder; no
     # frame sampling means small highlights and rare colors are not discarded.
     palette = build_adaptive_palette_bgra(
-        width, height, frames, alpha_threshold=0, alpha_palette=alpha_palette
+        width, height, frames, alpha_threshold=alpha_threshold,
+        alpha_palette=alpha_palette
     )
     if len(palette) != 1024:
         raise ValueError(f"Palette builder returned {len(palette)} bytes; expected 1024")
@@ -224,7 +244,7 @@ def write_locoland_vid(path: str, settings,
         quantize_rgba(
             width, height, frame,
             alpha_palette=alpha_palette,
-            alpha_threshold=0,
+            alpha_threshold=alpha_threshold,
             palette_bgra=palette,
         )
         for frame in frames

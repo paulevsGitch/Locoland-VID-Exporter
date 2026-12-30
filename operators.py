@@ -372,7 +372,7 @@ def _locoland_should_capture_z_words(settings) -> bool:
 def _locoland_shadow_mode(settings) -> str:
     """Return the selected VID shadow generator, with legacy-scene fallback."""
     mode = str(getattr(settings, "shadow_mode", "") or "").upper()
-    if mode in {"NONE", "SHADOW_VOLUME", "ALPHA_BASED"}:
+    if mode in {"NONE", "SHADOW_VOLUME", "ALPHA_BASED", "SILHOUETTE"}:
         return mode
     # Compatibility for settings objects created by older add-on versions.
     return "ALPHA_BASED" if bool(getattr(settings, "shadow_points_enabled", False)) else "NONE"
@@ -391,9 +391,16 @@ def _locoland_should_capture_main_position(settings) -> bool:
     )
 
 
-def _locoland_has_visible_alpha(rgba) -> bool:
-    """Return whether the captured image contains any visible pixels."""
-    return any(int(rgba[offset]) > 8 for offset in range(3, len(rgba), 4))
+def _locoland_alpha_threshold(settings) -> int:
+    """Return the alpha cutoff defined by the selected export preset."""
+    from .vid.constants import alpha_threshold_for_settings
+    return alpha_threshold_for_settings(settings)
+
+
+def _locoland_has_visible_alpha(rgba, settings=None) -> bool:
+    """Return whether the captured image contains pixels retained by the VID preset."""
+    threshold = _locoland_alpha_threshold(settings)
+    return any(int(rgba[offset]) > threshold for offset in range(3, len(rgba), 4))
 
 
 def _locoland_begin_shadowcaster_exclusion(context, settings):
@@ -660,6 +667,25 @@ def _locoland_capture_shadow_points(
             _append_log(settings, message)
 
     shadowcaster = getattr(settings, "shadowcaster_object", None)
+    if mode == "SILHOUETTE":
+        from .render.silhouette_capture import capture_silhouette_shadow_points
+
+        if shadowcaster is not None:
+            geometry_objects = [shadowcaster]
+        else:
+            geometry_objects = list(export_objects or ())
+        points = capture_silhouette_shadow_points(
+            context,
+            geometry_objects,
+            temp_dir=temp_dir,
+            token=token,
+            alpha_threshold=_locoland_alpha_threshold(settings),
+            warning_callback=emit_warning,
+        )
+        source = "selected Shadowcaster" if shadowcaster is not None else "evaluated export objects"
+        _append_log(settings, f"Silhouette generated {len(points)} point(s) from {source}")
+        return points
+
     if mode == "SHADOW_VOLUME":
         from .vid.shadow_volume import build_shadow_points_from_scene
 
@@ -704,7 +730,8 @@ def _locoland_capture_shadow_points(
     if shadowcaster is not None:
         from .render.shadow_capture import capture_shadowcaster_buffers
         shadow_width, shadow_height, shadow_rgba, shadow_z_buffer, shadow_warnings = capture_shadowcaster_buffers(
-            context, shadowcaster, temp_dir=temp_dir, token=token
+            context, shadowcaster, temp_dir=temp_dir, token=token,
+            alpha_threshold=_locoland_alpha_threshold(settings),
         )
         for warning in shadow_warnings:
             emit_warning(warning)
@@ -714,7 +741,7 @@ def _locoland_capture_shadow_points(
             f"Validated_Position_bytes={len(shadow_z_buffer)}",
         )
 
-    if not _locoland_has_visible_alpha(shadow_rgba):
+    if not _locoland_has_visible_alpha(shadow_rgba, settings):
         return []
     if shadow_z_buffer is None:
         raise RuntimeError(
@@ -723,12 +750,277 @@ def _locoland_capture_shadow_points(
 
     from .vid.shadow_points import build_shadow_points
     points = build_shadow_points(
-        shadow_width, shadow_height, shadow_rgba, shadow_z_buffer
+        shadow_width, shadow_height, shadow_rgba, shadow_z_buffer,
+        alpha_threshold=_locoland_alpha_threshold(settings),
     )
     source = "Shadowcaster render" if shadowcaster is not None else "main alpha/Position buffers"
     _append_log(settings, f"Alpha-Based generated {len(points)} point(s) from {source}")
     return points
 
+
+
+def _camera_state_copy_value(value):
+    """Copy Blender vectors and matrices without duplicating referenced datablocks."""
+    if value is None or isinstance(value, (str, bytes, int, float, bool)):
+        return value
+    if hasattr(value, "bl_rna"):
+        return value
+    try:
+        return value.copy()
+    except Exception:
+        pass
+    if isinstance(value, (tuple, list)):
+        return tuple(value)
+    try:
+        return tuple(value)
+    except Exception:
+        return value
+
+
+def _capture_camera_data_state(camera_data):
+    """Capture writable scalar and vector settings from a Camera datablock."""
+    if camera_data is None:
+        return None
+    state = {}
+    try:
+        properties = camera_data.bl_rna.properties
+    except Exception:
+        properties = ()
+    for prop in properties:
+        name = getattr(prop, "identifier", "")
+        if not name or name == "rna_type" or getattr(prop, "is_readonly", False):
+            continue
+        if getattr(prop, "type", "") == "COLLECTION":
+            continue
+        try:
+            value = getattr(camera_data, name)
+            if getattr(prop, "type", "") == "POINTER":
+                if name == "dof" and value is not None:
+                    nested = {}
+                    for nested_prop in value.bl_rna.properties:
+                        nested_name = getattr(nested_prop, "identifier", "")
+                        if (
+                            not nested_name
+                            or nested_name == "rna_type"
+                            or getattr(nested_prop, "is_readonly", False)
+                            or getattr(nested_prop, "type", "") == "COLLECTION"
+                        ):
+                            continue
+                        try:
+                            nested_value = getattr(value, nested_name)
+                            if getattr(nested_prop, "type", "") == "POINTER":
+                                nested[nested_name] = nested_value
+                            elif getattr(nested_prop, "is_array", False):
+                                nested[nested_name] = tuple(nested_value)
+                            else:
+                                nested[nested_name] = _camera_state_copy_value(nested_value)
+                        except Exception:
+                            pass
+                    state[name] = ("NESTED", value, nested)
+                else:
+                    state[name] = ("VALUE", value)
+            elif getattr(prop, "is_array", False):
+                state[name] = ("VALUE", tuple(value))
+            else:
+                state[name] = ("VALUE", _camera_state_copy_value(value))
+        except Exception:
+            pass
+    return state
+
+
+def _restore_camera_data_state(camera_data, state):
+    if camera_data is None or not state:
+        return
+    for name, entry in state.items():
+        try:
+            kind = entry[0]
+            if kind == "NESTED":
+                nested_owner = getattr(camera_data, name, None)
+                if nested_owner is None:
+                    continue
+                for nested_name, nested_value in entry[2].items():
+                    try:
+                        setattr(nested_owner, nested_name, nested_value)
+                    except Exception:
+                        pass
+            else:
+                setattr(camera_data, name, entry[1])
+        except Exception:
+            pass
+
+
+def _capture_preview_camera_state(context):
+    """Capture the export-camera rig and viewport framing before preview calibration."""
+    scene = context.scene
+    rig_names = (
+        "LocolandCameraPivot",
+        "Camera (Game) render.Target",
+        "Camera (Game) render",
+    )
+    objects = []
+    seen = set()
+    for name in rig_names:
+        try:
+            obj = scene.objects.get(name)
+        except Exception:
+            obj = None
+        if obj is not None and obj.as_pointer() not in seen:
+            objects.append(obj)
+            seen.add(obj.as_pointer())
+    active_camera = getattr(scene, "camera", None)
+    if active_camera is not None:
+        try:
+            pointer = active_camera.as_pointer()
+        except Exception:
+            pointer = id(active_camera)
+        if pointer not in seen:
+            objects.append(active_camera)
+            seen.add(pointer)
+
+    object_states = []
+    for obj in objects:
+        values = {}
+        for name in (
+            "parent", "parent_type", "parent_bone", "rotation_mode",
+            "location", "rotation_euler", "rotation_quaternion",
+            "rotation_axis_angle", "scale", "delta_location",
+            "delta_rotation_euler", "delta_rotation_quaternion", "delta_scale",
+            "matrix_parent_inverse", "matrix_basis",
+        ):
+            try:
+                values[name] = _camera_state_copy_value(getattr(obj, name))
+            except Exception:
+                pass
+        try:
+            collections = tuple(obj.users_collection)
+        except Exception:
+            collections = ()
+        camera_data = getattr(obj, "data", None) if getattr(obj, "type", None) == "CAMERA" else None
+        object_states.append({
+            "object": obj,
+            "values": values,
+            "collections": collections,
+            "camera_data": camera_data,
+            "camera_data_values": _capture_camera_data_state(camera_data),
+        })
+
+    viewport_states = []
+    try:
+        windows = list(context.window_manager.windows)
+    except Exception:
+        windows = []
+    for window in windows:
+        screen = getattr(window, "screen", None)
+        for area in getattr(screen, "areas", ()) if screen is not None else ():
+            if getattr(area, "type", None) != "VIEW_3D":
+                continue
+            space = getattr(area, "spaces", None)
+            space = getattr(space, "active", None) if space is not None else None
+            region_3d = getattr(space, "region_3d", None)
+            if space is None or region_3d is None:
+                continue
+            space_values = {}
+            region_values = {}
+            for name in ("lock_camera", "camera"):
+                try:
+                    space_values[name] = _camera_state_copy_value(getattr(space, name))
+                except Exception:
+                    pass
+            for name in (
+                "view_perspective", "view_location", "view_rotation",
+                "view_distance", "view_camera_zoom", "view_camera_offset",
+            ):
+                try:
+                    region_values[name] = _camera_state_copy_value(getattr(region_3d, name))
+                except Exception:
+                    pass
+            viewport_states.append((space, space_values, region_3d, region_values))
+
+    return {
+        "scene_camera": active_camera,
+        "objects": object_states,
+        "viewports": viewport_states,
+    }
+
+
+def _restore_preview_camera_state(context, state):
+    """Restore the original scene camera, camera-rig transforms and viewport framing."""
+    if not state:
+        return
+    scene = context.scene
+    try:
+        scene.camera = state.get("scene_camera")
+    except Exception:
+        pass
+
+    object_states = state.get("objects", ())
+    for item in object_states:
+        obj = item.get("object")
+        values = item.get("values", {})
+        if obj is None:
+            continue
+        try:
+            obj.parent = values.get("parent")
+        except Exception:
+            pass
+        for name in ("parent_type", "parent_bone", "rotation_mode"):
+            if name in values:
+                try:
+                    setattr(obj, name, values[name])
+                except Exception:
+                    pass
+        try:
+            original_collections = item.get("collections", ())
+            for collection in tuple(getattr(obj, "users_collection", ())):
+                if collection not in original_collections:
+                    collection.objects.unlink(obj)
+            for collection in original_collections:
+                if obj.name not in collection.objects:
+                    collection.objects.link(obj)
+        except Exception:
+            pass
+
+    for item in object_states:
+        obj = item.get("object")
+        values = item.get("values", {})
+        if obj is None:
+            continue
+        for name in (
+            "matrix_parent_inverse", "location", "rotation_euler",
+            "rotation_quaternion", "rotation_axis_angle", "scale",
+            "delta_location", "delta_rotation_euler",
+            "delta_rotation_quaternion", "delta_scale", "matrix_basis",
+        ):
+            if name in values:
+                try:
+                    setattr(obj, name, values[name])
+                except Exception:
+                    pass
+        _restore_camera_data_state(
+            item.get("camera_data"), item.get("camera_data_values")
+        )
+
+    for space, space_values, region_3d, region_values in state.get("viewports", ()):
+        for name, value in space_values.items():
+            try:
+                setattr(space, name, value)
+            except Exception:
+                pass
+        for name, value in region_values.items():
+            try:
+                setattr(region_3d, name, value)
+            except Exception:
+                pass
+
+    try:
+        context.view_layer.update()
+    except Exception:
+        pass
+    try:
+        from .scene_setup import remember_locoland_rig_sync_snapshot
+        remember_locoland_rig_sync_snapshot(scene)
+    except Exception:
+        pass
 
 
 def _apply_locoland_camera_calibration(context, settings, direction_count: int):
@@ -745,7 +1037,9 @@ def _apply_locoland_camera_calibration(context, settings, direction_count: int):
     return info
 
 
-def _alpha_edge_report(width: int, height: int, rgba, frame_index: int = 0) -> dict:
+def _alpha_edge_report(
+    width: int, height: int, rgba, frame_index: int = 0, alpha_threshold: int = 0
+) -> dict:
     data = bytes(rgba)
     visible = 0
     min_x = width
@@ -759,7 +1053,7 @@ def _alpha_edge_report(width: int, height: int, rgba, frame_index: int = 0) -> d
         row = y * width * 4
         for x in range(width):
             a = data[row + x * 4 + 3]
-            if a:
+            if a > int(alpha_threshold):
                 visible += 1
                 if x < min_x: min_x = x
                 if x > max_x: max_x = x
@@ -798,6 +1092,7 @@ def _render_current_rgba(
     external_exr_prefix: str | None = None,
     temp_dir: str | None = None,
     temp_prefix: str = "color",
+    alpha_threshold: int = 0,
 ):
     """Capture the Blender render buffer without changing scene materials."""
     from .render.capture import render_current_rgba
@@ -811,7 +1106,9 @@ def _render_current_rgba(
         temp_dir=temp_dir,
         temp_prefix=temp_prefix,
     )
-    edge = _alpha_edge_report(width, height, rgba, frame_index)
+    edge = _alpha_edge_report(
+        width, height, rgba, frame_index, alpha_threshold=alpha_threshold
+    )
     edge["attempt"] = 1
     edge["guard_attempt"] = 1
     edge["guard_attempts"] = 1
@@ -1018,6 +1315,46 @@ def _restore_object_core_isolation(context, states):
         restore_object_render_isolation(context, states)
 
 
+def _capture_camera_panel_settings(settings):
+    """Capture the camera values shown in the Locoland export panel."""
+    names = (
+        "camera_height",
+        "camera_distance",
+        "camera_target_z",
+        "camera_ortho_scale",
+        "camera_shift_x",
+        "camera_shift_y",
+        "camera_yaw_offset_deg",
+    )
+    values = {}
+    for name in names:
+        try:
+            values[name] = getattr(settings, name)
+        except Exception:
+            pass
+    return values
+
+
+def _restore_camera_panel_settings(scene, settings, state):
+    """Restore camera panel values without triggering a rig recalibration."""
+    if not state:
+        return
+    from .scene_setup import (
+        remember_locoland_rig_sync_snapshot,
+        set_locoland_rig_sync_active,
+    )
+    set_locoland_rig_sync_active(scene, True)
+    try:
+        for name, value in state.items():
+            try:
+                setattr(settings, name, value)
+            except Exception:
+                pass
+    finally:
+        set_locoland_rig_sync_active(scene, False)
+    remember_locoland_rig_sync_snapshot(scene)
+
+
 class LocolandVID_OT_export_current_frame:
     bl_idname = "locoland.export_current_frame"
     bl_label = "Render Current Frame to VID"
@@ -1033,6 +1370,25 @@ class LocolandVID_OT_export_current_frame:
             return {"CANCELLED"}
         if not _preflight_or_report(context, settings, self, path, operation="single_frame", needs_camera=True):
             return {"CANCELLED"}
+
+        camera_state = None
+        camera_panel_state = None
+        try:
+            # Flush any pending manual-rig or panel edits before export_busy
+            # suppresses the depsgraph synchronization handler.
+            from .scene_setup import sync_locoland_settings_from_rig
+            sync_locoland_settings_from_rig(context.scene)
+            try:
+                context.view_layer.update()
+            except Exception:
+                pass
+            camera_state = _capture_preview_camera_state(context)
+            camera_panel_state = _capture_camera_panel_settings(settings)
+        except Exception as exc:
+            _log_script_exception("Current-frame camera state capture", exc, settings)
+            self.report({"ERROR"}, f"Could not preserve the current camera state: {exc}")
+            return {"CANCELLED"}
+
         isolation = []
         progress_started = False
         success = False
@@ -1046,7 +1402,13 @@ class LocolandVID_OT_export_current_frame:
             _begin_export_progress(context, settings, "Single frame export", 4, "Preparing scene")
             progress_started = True
             _append_log(settings, f"Export current frame started: {path}; writer_mode={getattr(settings, 'writer_mode', 'SAFE_SPRITE_BASELINE')}")
-            _apply_locoland_camera_calibration(context, settings, 1)
+            if context.scene.camera is None:
+                raise RuntimeError("Current Frame export requires an active scene camera")
+            _append_log(
+                settings,
+                f"Current Frame camera: using active camera '{context.scene.camera.name}' as-is; "
+                "export calibration is not reapplied.",
+            )
             from .scene_setup import apply_locoland_render_setup
             apply_locoland_render_setup(context)
             objs = _resolve_export_objects(context, settings)
@@ -1076,6 +1438,7 @@ class LocolandVID_OT_export_current_frame:
                 external_exr_prefix=(position_session.get("color_prefix") if needs_position else None),
                 temp_dir=export_temp_dir,
                 temp_prefix="color_current_frame",
+                alpha_threshold=_locoland_alpha_threshold(settings),
             )
             _update_export_progress(context, settings, 2, 4, "Capturing payload")
             _append_log(settings, f"Render captured: {width}x{height}, bytes={len(rgba)}, attempt={edge_report.get('attempt', 1)}/{edge_report.get('guard_attempts', 1)}, auto_expand_removed=1 expanded={edge_report.get('expanded_count', 0)}")
@@ -1084,7 +1447,7 @@ class LocolandVID_OT_export_current_frame:
             main_z_words = None
             main_shadow_z_words = None
             if position_session is not None:
-                if _locoland_has_visible_alpha(rgba):
+                if _locoland_has_visible_alpha(rgba, settings):
                     from .render.depth_capture import finish_position_pass_capture
                     zres = finish_position_pass_capture(context, position_session, rgba)
                     position_session = None
@@ -1145,6 +1508,14 @@ class LocolandVID_OT_export_current_frame:
                 _restore_object_core_isolation(context, isolation)
             except Exception as cleanup_exc:
                 _log_script_exception("Current-frame render isolation restoration", cleanup_exc, settings)
+            try:
+                _restore_preview_camera_state(context, camera_state)
+            except Exception as cleanup_exc:
+                _log_script_exception("Current-frame camera-rig restoration", cleanup_exc, settings)
+            try:
+                _restore_camera_panel_settings(context.scene, settings, camera_panel_state)
+            except Exception as cleanup_exc:
+                _log_script_exception("Current-frame camera panel restoration", cleanup_exc, settings)
             finally:
                 if export_temp_dir:
                     from .render.temp import safe_cleanup_export_temp_dir
@@ -1271,6 +1642,7 @@ class LocolandVID_OT_render_directions:
                         ),
                         temp_dir=export_temp_dir,
                         temp_prefix=f"color_direction_{i + 1:03d}",
+                        alpha_threshold=_locoland_alpha_threshold(settings),
                     )
                     _append_log(settings, f"Captured direction {i + 1}/{count}: {w}x{h}, bytes={len(rgba)}, attempt={edge_report.get('attempt', 1)}/{edge_report.get('guard_attempts', 1)}, auto_expand_removed=1 expanded={edge_report.get('expanded_count', 0)}")
                     _warn_capture_edges(settings, edge_report, self.report)
@@ -1282,7 +1654,7 @@ class LocolandVID_OT_render_directions:
                     main_z_words = None
                     main_shadow_z_words = None
                     if direction_position_session is not None:
-                        if _locoland_has_visible_alpha(rgba):
+                        if _locoland_has_visible_alpha(rgba, settings):
                             from .render.depth_capture import finish_position_pass_capture
                             zres = finish_position_pass_capture(context, direction_position_session, rgba)
                             direction_position_session = None
@@ -1615,7 +1987,7 @@ class LocolandVID_OT_render_animation:
                 cancel_position_pass_capture,
                 finish_position_pass_capture,
             )
-            if _locoland_has_visible_alpha(rgba):
+            if _locoland_has_visible_alpha(rgba, self._settings):
                 z_result = finish_position_pass_capture(context, self._position_session, rgba)
                 self._position_session = None
                 main_z_words = z_result.z_words
@@ -1859,6 +2231,199 @@ class LocolandVID_OT_render_animation:
             return self._finish(context, success=False, note=f"Animation export failed: {exc}")
 
 
+class LocolandVID_OT_shadow_preview:
+    bl_idname = "locoland.shadow_preview"
+    bl_label = "Build Shadow Preview"
+    bl_description = "Run the selected shadow-point pipeline and preview its final VID ground projection"
+    bl_options = {"REGISTER", "UNDO"}
+
+    action = "BUILD"
+
+    @classmethod
+    def poll(cls, context):
+        scene = getattr(context, "scene", None)
+        settings = getattr(scene, "locoland_vid_export", None) if scene else None
+        return bool(
+            scene is not None
+            and settings is not None
+            and _locoland_shadow_mode(settings) != "NONE"
+            and not bool(getattr(settings, "export_busy", False))
+        )
+
+    def execute(self, context):
+        import shutil
+        import tempfile
+
+        scene = context.scene
+        settings = scene.locoland_vid_export
+        from .render.silhouette_preview import (
+            create_shadow_preview,
+            has_shadow_preview,
+            remove_shadow_preview,
+            vid_shadow_points_to_world_loop,
+        )
+
+        if self.action == "REMOVE":
+            removed = remove_shadow_preview(scene)
+            self.report({"INFO"}, "Shadow preview removed" if removed else "No shadow preview to remove")
+            return {"FINISHED"}
+
+        mode = _locoland_shadow_mode(settings)
+        if mode == "NONE":
+            self.report({"WARNING"}, "Select a shadow mode before building a preview")
+            return {"CANCELLED"}
+
+        temp_dir = tempfile.mkdtemp(prefix="locoland_vid_shadow_preview_")
+        camera_state = None
+        isolation_states = []
+        shadowcaster_states = []
+        position_session = None
+        try:
+            camera_state = _capture_preview_camera_state(context)
+            # Preview uses the active camera exactly as positioned by the user.
+            # Applying export calibration here would move the rig before the pass
+            # and distort the first preview when saved settings are not synchronized.
+            _ensure_supported_baseline_format(settings)
+            from .scene_setup import apply_locoland_render_setup
+            apply_locoland_render_setup(context)
+            try:
+                context.view_layer.update()
+            except Exception:
+                pass
+
+            export_objects = _resolve_export_objects(context, settings)
+            if not export_objects and getattr(settings, "shadowcaster_object", None) is not None:
+                export_objects = [settings.shadowcaster_object]
+            if not export_objects:
+                raise RuntimeError("No export objects are available for the shadow preview")
+            isolation_states = _begin_object_core_isolation(context, settings, export_objects)
+            shadowcaster_states = _locoland_begin_shadowcaster_exclusion(context, settings)
+
+            from .render.capture import _expected_render_size
+            width, height = _expected_render_size(scene)
+            report_once = _locoland_once_report_callback(self.report)
+            token = f"preview_frame_{int(scene.frame_current)}"
+
+            if mode == "ALPHA_BASED" and getattr(settings, "shadowcaster_object", None) is None:
+                # Same combined color + Position/Depth render as normal export.
+                from .render.depth_capture import (
+                    begin_position_pass_capture,
+                    cancel_position_pass_capture,
+                    finish_position_pass_capture,
+                )
+                alpha_threshold = _locoland_alpha_threshold(settings)
+                position_session = begin_position_pass_capture(
+                    context,
+                    temp_dir=temp_dir,
+                    token=token,
+                    alpha_threshold=alpha_threshold,
+                )
+                try:
+                    width, height, rgba, edge_report = _render_current_rgba(
+                        context,
+                        frame_index=0,
+                        do_render=True,
+                        unpremultiply=False,
+                        external_exr_dir=position_session.get("tmpdir"),
+                        external_exr_prefix=position_session.get("color_prefix"),
+                        temp_dir=temp_dir,
+                        temp_prefix=f"preview_color_{token}",
+                        alpha_threshold=alpha_threshold,
+                    )
+                    if not _locoland_has_visible_alpha(rgba, settings):
+                        cancel_position_pass_capture(position_session)
+                        position_session = None
+                        points = []
+                    else:
+                        z_result = finish_position_pass_capture(context, position_session, rgba)
+                        position_session = None
+                        for warning in z_result.warnings:
+                            _append_log(settings, warning)
+                            report_once({"WARNING"}, _compact_status_message(warning))
+                        points = _locoland_capture_shadow_points(
+                            context, settings, rgba, z_result.shadow_z_words,
+                            width, height, temp_dir=temp_dir, token=token,
+                            export_objects=export_objects,
+                            report_callback=report_once,
+                        )
+                finally:
+                    if position_session is not None:
+                        cancel_position_pass_capture(position_session)
+                        position_session = None
+            else:
+                # Shadow Volume extracts evaluated geometry. Silhouette performs
+                # its shadow-mask render plus full ray-resolution pass. Alpha-Based
+                # with a Shadowcaster performs its isolated color/Position/Depth pass.
+                points = _locoland_capture_shadow_points(
+                    context,
+                    settings,
+                    None,
+                    None,
+                    width,
+                    height,
+                    temp_dir=temp_dir,
+                    token=token,
+                    export_objects=export_objects,
+                    report_callback=report_once,
+                )
+
+            if not points:
+                raise RuntimeError(
+                    f"{mode.replace('_', ' ').title()} produced no valid shadow points for the current frame"
+                )
+
+            world_loop, line_radius = vid_shadow_points_to_world_loop(
+                context, points, width, height
+            )
+            create_shadow_preview(
+                context,
+                [world_loop],
+                line_radius,
+                mode=mode,
+            )
+            if not has_shadow_preview(scene):
+                raise RuntimeError("The final VID shadow points could not be displayed as a preview")
+
+            _append_log(
+                settings,
+                f"Shadow preview built from final {mode} output: frame={scene.frame_current}; "
+                f"points={len(points)}; world_curve_vertices={len(world_loop)}",
+            )
+            self.report(
+                {"INFO"},
+                f"{mode.replace('_', ' ').title()} shadow preview built ({len(points)} points)",
+            )
+            return {"FINISHED"}
+        except Exception as exc:
+            _log_script_exception("Build VID shadow preview", exc, settings)
+            _append_log(settings, f"Shadow preview failed ({mode}): {exc}")
+            self.report({"ERROR"}, f"Shadow preview failed: {exc}")
+            return {"CANCELLED"}
+        finally:
+            if position_session is not None:
+                try:
+                    from .render.depth_capture import cancel_position_pass_capture
+                    cancel_position_pass_capture(position_session)
+                except Exception as cleanup_exc:
+                    _log_script_exception("Shadow preview Position-session cleanup", cleanup_exc, settings)
+            try:
+                _restore_object_core_isolation(context, isolation_states)
+            except Exception as cleanup_exc:
+                _log_script_exception("Shadow preview object-isolation cleanup", cleanup_exc, settings)
+            try:
+                _locoland_restore_shadowcaster_exclusion(context, shadowcaster_states)
+            except Exception as cleanup_exc:
+                _log_script_exception("Shadow preview Shadowcaster cleanup", cleanup_exc, settings)
+            try:
+                _restore_preview_camera_state(context, camera_state)
+            except Exception as cleanup_exc:
+                _log_script_exception("Shadow preview camera-state restoration", cleanup_exc, settings)
+            try:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+            except Exception:
+                pass
+
+
 def make_classes():
     """Create and return the Blender operator classes used by the add-on."""
     import bpy
@@ -1895,6 +2460,18 @@ def make_classes():
     class _RenderAnimation(LocolandVID_OT_render_animation, bpy.types.Operator):
         pass
 
+    class _ShadowPreview(LocolandVID_OT_shadow_preview, bpy.types.Operator):
+        action: EnumProperty(
+            name="Action",
+            items=(
+                ("BUILD", "Build", "Build preview for the current frame"),
+                ("UPDATE", "Update", "Rebuild preview for the current frame"),
+                ("REMOVE", "Remove", "Remove the current preview"),
+            ),
+            default="BUILD",
+            options={"HIDDEN"},
+        )
+
     return [
         _SetupScene,
         _ResetLight,
@@ -1905,4 +2482,5 @@ def make_classes():
         _ExportCurrentFrame,
         _RenderDirections,
         _RenderAnimation,
+        _ShadowPreview,
     ]

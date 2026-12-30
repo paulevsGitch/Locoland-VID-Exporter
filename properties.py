@@ -4,6 +4,7 @@
 
 _FPS_SYNC_HANDLER = None
 _RIG_SYNC_HANDLER = None
+_SHADOW_PREVIEW_FRAME_HANDLER = None
 
 
 def _log_property_exception(operation, exception, settings=None):
@@ -15,16 +16,75 @@ def _log_property_exception(operation, exception, settings=None):
         # Diagnostics must never replace the original property-update exception.
         pass
 
-def _on_export_mode_changed(self, _context):
-    """Choose the default VID shadow algorithm when the export preset changes."""
+def _remove_shadow_preview_for_settings(settings, context=None):
+    """Remove a stale viewport-only preview after a preset/mode change."""
+    scene = getattr(context, "scene", None) if context is not None else None
+    if scene is None:
+        scene = getattr(settings, "id_data", None)
+    if scene is None or not hasattr(scene, "objects"):
+        return
+    try:
+        from .render.silhouette_preview import remove_shadow_preview
+        remove_shadow_preview(scene)
+    except Exception as exc:
+        _log_property_exception("Hide Silhouette shadow preview", exc, settings)
+
+
+def _on_shadow_mode_changed(self, context):
+    """Discard a preview whenever its selected shadow-generation mode changes."""
+    _remove_shadow_preview_for_settings(self, context)
+
+
+def _on_export_mode_changed(self, context):
+    """Apply the preset default and hide previews tied to the previous preset."""
+    _remove_shadow_preview_for_settings(self, context)
     try:
         self.shadow_mode = (
-            "SHADOW_VOLUME"
+            "ALPHA_BASED"
             if str(self.export_mode) == "UNIT_MONSTER_VIDZ"
             else "NONE"
         )
     except Exception as exc:
         _log_property_exception("VID shadow-mode preset default update", exc, self)
+
+
+def register_shadow_preview_frame_handler():
+    """Discard current-frame previews when the user changes the timeline frame."""
+    global _SHADOW_PREVIEW_FRAME_HANDLER
+    import bpy
+    from bpy.app.handlers import persistent
+
+    if _SHADOW_PREVIEW_FRAME_HANDLER is None:
+        @persistent
+        def _handler(scene, *_args):
+            try:
+                from .render.silhouette_preview import find_shadow_preview, remove_shadow_preview
+                preview = find_shadow_preview(scene)
+                if preview is not None:
+                    settings = getattr(scene, "locoland_vid_export", None)
+                    mode = str(getattr(settings, "shadow_mode", "NONE")) if settings is not None else "NONE"
+                    preview_mode = str(preview.get("locoland_vid_shadow_preview_mode", "SILHOUETTE"))
+                    built_frame = int(preview.get("locoland_vid_shadow_preview_frame", -1))
+                    if mode == "NONE" or mode != preview_mode or built_frame != int(scene.frame_current):
+                        remove_shadow_preview(scene)
+            except Exception:
+                pass
+        _SHADOW_PREVIEW_FRAME_HANDLER = _handler
+
+    handlers = bpy.app.handlers.frame_change_post
+    if _SHADOW_PREVIEW_FRAME_HANDLER not in handlers:
+        handlers.append(_SHADOW_PREVIEW_FRAME_HANDLER)
+
+
+def unregister_shadow_preview_frame_handler():
+    """Unregister the current-frame preview invalidation handler."""
+    global _SHADOW_PREVIEW_FRAME_HANDLER
+    try:
+        import bpy
+        if _SHADOW_PREVIEW_FRAME_HANDLER in bpy.app.handlers.frame_change_post:
+            bpy.app.handlers.frame_change_post.remove(_SHADOW_PREVIEW_FRAME_HANDLER)
+    except Exception:
+        pass
 
 
 def register_fps_sync():
@@ -372,13 +432,15 @@ def register_props():
                 ("NONE", "None", "Do not generate or write VID shadow points", 0),
                 ("ALPHA_BASED", "Alpha-Based", "Generate reliable shadow points from validated rendered Alpha, Position and Depth buffers", 1),
                 ("SHADOW_VOLUME", "Shadow Volume", "Extract silhouette edges from evaluated source geometry; a simplified Shadowcaster is recommended for dense models", 2),
+                ("SILHOUETTE", "Silhouette", "Render the cast shadow, vectorize its outline and resolve 3D surface points with rays", 3),
             ),
-            default="SHADOW_VOLUME",
+            default="ALPHA_BASED",
             description="Select how VID shadow points are generated",
+            update=_on_shadow_mode_changed,
         )
         shadowcaster_object: PointerProperty(
             name="Shadowcaster Object", type=bpy.types.Object,
-            description="Optional simplified shadow source. Alpha-Based renders it in an isolated Position/Depth pass; Shadow Volume extracts silhouette edges directly from its evaluated geometry and Geometry Nodes instances.",
+            description="Optional simplified shadow source. Alpha-Based renders it in an isolated Position/Depth pass; Shadow Volume extracts evaluated geometry; Silhouette renders its cast shadow and resolves surface points by ray casting.",
         )
         render_size_preset: EnumProperty(name="VID Size", items=size_items, default="120x120", update=_on_size_preset_changed)
         render_width: IntProperty(name="Width", default=120, min=1, max=4096, update=_on_render_size_changed)
@@ -536,7 +598,7 @@ def register_props():
                     else:
                         saved_mode = legacy.get("export_mode", current.export_mode) if legacy else current.export_mode
                         current.shadow_mode = (
-                            "SHADOW_VOLUME"
+                            "ALPHA_BASED"
                             if str(saved_mode) in {"UNIT_MONSTER_VIDZ", "UNIT", "OBJECT_WITH_Z"}
                             else "NONE"
                         )
