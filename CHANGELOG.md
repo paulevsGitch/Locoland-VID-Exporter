@@ -1,6 +1,21 @@
 # Changelog
 
-All notable changes to Locoland VID Exporter are documented here. The version in `__init__.py` is the single source of truth for build archives, Git tags, and GitHub release titles.
+## 1.3.0
+
+- Added VID shadow point generation with X/Y/Z coordinate support and a limit of 255 points per frame.
+- Added three shadow generation modes: None, Alpha-Based, and Shadow Volume.
+- Implemented Alpha-Based shadow generation using Alpha, Depth, and Position passes, including negative height and invalid pixel handling.
+- Implemented geometric silhouette extraction for Shadow Volume using evaluated geometry, with support for modifiers, Geometry Nodes, and instances.
+- Added support for a separate Shadowcaster object in both shadow generation modes.
+- Added performance warnings for overly complex Shadow Volume geometry.
+- Fixed Shadowcaster visibility handling, including hidden collections and Geometry Nodes evaluation.
+- Integrated shadow point generation into all export modes: single frame, directions, and animation.
+- Updated preset defaults: Object with Z uses Shadow Volume; Transparent Object uses None.
+- Fixed preset synchronization to preserve user-defined settings.
+- Separated VID Shadow Points and Sun Shadows settings in the UI.
+- Updated default camera settings: Height and Distance set to 176.0.
+- Updated the default sun position to (-100.0, -100.0, 188.694).
+- Restored and expanded the README Code layout section with descriptions of project modules.
 
 ## 1.2.0
 

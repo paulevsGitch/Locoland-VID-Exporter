@@ -75,7 +75,12 @@ def apply_export_mode(settings, key: str) -> ExportModeDef:
     if mode is None:
         raise ValueError(f"Unknown Locoland VID preset: {key}")
 
-    settings.export_mode = mode.key
+    # The export preflight calls this function for every render. Reassigning
+    # the same enum can invoke its update callback and reset user-owned options
+    # (notably VID Shadow Points). Only a real preset change may trigger it.
+    current_key = canonical_export_mode_key(getattr(settings, "export_mode", ""))
+    if current_key != mode.key:
+        settings.export_mode = mode.key
     settings.mesh = mode.mesh
     settings.pixel_format = mode.pixel_format
     settings.writer_mode = mode.writer_mode

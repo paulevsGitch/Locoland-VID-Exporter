@@ -78,25 +78,42 @@ def _emit_skip_only(stream: bytearray, skip: int) -> None:
         skip -= count
 
 
-def _encode_data_frame(image: QuantizedImage, zframe: bytes | bytearray | None,
-                       include_z: bool) -> bytes:
-    """Encode one Locoland DATA frame using row-wise transparent-skip RLE.
+def _encode_data_frame(
+    image: QuantizedImage,
+    zframe: bytes | bytearray | None,
+    include_z: bool,
+    shadow_points: Iterable[tuple[int, int, int]] = (),
+) -> bytes:
+    """Encode one DATA frame, including its optional ordered shadow outline.
 
-    Each visible run stores a skip byte and a pixel-count byte. For Object with
-    Z, each run's little-endian 16-bit depth words precede its palette indices.
-    Every row ends with a zero/zero pair. The packet's first DWORD is the size
-    of the following DATA stream.
+    The frame header stores a signed WORD point count followed by signed
+    ``(x, y, z)`` WORD triplets, then the existing ``top`` and ``height`` WORDs.
+    The bitmap rows retain the original transparent-skip RLE representation.
     """
     width, height = image.width, image.height
+    points = []
+    for point in shadow_points or ():
+        if len(point) != 3:
+            raise ValueError("Every shadow point must contain x, y, and z")
+        values = tuple(int(value) for value in point)
+        if any(value < -32768 or value > 32767 for value in values):
+            raise ValueError("Shadow point coordinates must fit signed 16-bit values")
+        points.append(values)
+        if len(points) > 255:
+            raise ValueError("Locoland shadow outlines are limited to 255 points per frame")
+
+    raw = bytearray(struct.pack("<h", len(points)))
+    for point in points:
+        raw.extend(struct.pack("<3h", *point))
+
     bounds = _visible_bbox(image)
     if bounds is None:
-        # Locoland's bitmap loader accepts an empty DATA packet with a six-byte
-        # zero header, matching the engine's empty-sprite representation.
-        return struct.pack("<I", 6) + b"\x00" * 6
+        raw.extend(struct.pack("<HH", 0, 0))
+        return struct.pack("<I", len(raw)) + bytes(raw)
 
     _left, top, _right, bottom = bounds
     sprite_height = bottom - top
-    raw = bytearray(struct.pack("<HHH", 0, top, sprite_height))
+    raw.extend(struct.pack("<HH", top, sprite_height))
 
     for y in range(top, bottom):
         x = 0
@@ -148,7 +165,8 @@ def write_locoland_vid(path: str, settings,
                   rgba_frames: Iterable[bytes | bytearray | Iterable[tuple[int, int, int, int]]],
                   width: int, height: int,
                   zword_frames: Iterable[bytes | bytearray] | None = None,
-                  *, temp_dir: str | None = None) -> VidBuildResult:
+                  *, shadow_point_frames: Iterable[Iterable[tuple[int, int, int]]] | None = None,
+                  temp_dir: str | None = None) -> VidBuildResult:
     """Create a Locoland VID containing HEAD, PAL and DATA only.
 
     Palettes are shared across all frames so colors remain stable throughout an
@@ -171,6 +189,12 @@ def write_locoland_vid(path: str, settings,
         raise ValueError("VID frame count exceeds the HEAD WORD limit (65535)")
 
     zframes = list(zword_frames) if zword_frames is not None else []
+    shadowframes = (
+        [list(frame or ()) for frame in shadow_point_frames]
+        if shadow_point_frames is not None else [[] for _ in frames]
+    )
+    if len(shadowframes) != len(frames):
+        raise ValueError("Shadow point frame count must match the color frame count")
     pixel_count = width * height
     if include_z:
         if len(zframes) != len(frames):
@@ -210,6 +234,7 @@ def write_locoland_vid(path: str, settings,
             image,
             zframes[index] if include_z else None,
             include_z,
+            shadowframes[index],
         )
         for index, image in enumerate(quantized_frames)
     ]

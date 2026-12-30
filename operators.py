@@ -201,7 +201,7 @@ class LocolandVID_OT_reset_light:
                 set_locoland_rig_sync_active(context.scene, False)
             apply_locoland_lighting(context)
             remember_locoland_rig_sync_snapshot(context.scene)
-            _append_log(settings, "Sun reset to Locoland defaults: Strength 5, white, direction (-0.49, -0.35, 0.80), Angle 2.5°")
+            _append_log(settings, "Sun reset to Locoland defaults: Strength 5, white, position (-100.0, -100.0, 188.694), Angle 2.5°")
             self.report({"INFO"}, "Sun reset to defaults")
         except Exception as exc:
             _log_script_exception("Reset Sun", exc, settings)
@@ -368,6 +368,366 @@ def _locoland_should_capture_z_words(settings) -> bool:
         and bool(getattr(settings, "zbuffer", False))
     )
 
+
+def _locoland_shadow_mode(settings) -> str:
+    """Return the selected VID shadow generator, with legacy-scene fallback."""
+    mode = str(getattr(settings, "shadow_mode", "") or "").upper()
+    if mode in {"NONE", "SHADOW_VOLUME", "ALPHA_BASED"}:
+        return mode
+    # Compatibility for settings objects created by older add-on versions.
+    return "ALPHA_BASED" if bool(getattr(settings, "shadow_points_enabled", False)) else "NONE"
+
+
+def _locoland_shadow_points_enabled(settings) -> bool:
+    """Return whether the selected mode writes VID shadow points."""
+    return _locoland_shadow_mode(settings) != "NONE"
+
+
+def _locoland_should_capture_main_position(settings) -> bool:
+    """Capture Position for inline VID-Z or Alpha-Based without a Shadowcaster."""
+    return _locoland_should_capture_z_words(settings) or (
+        _locoland_shadow_mode(settings) == "ALPHA_BASED"
+        and getattr(settings, "shadowcaster_object", None) is None
+    )
+
+
+def _locoland_has_visible_alpha(rgba) -> bool:
+    """Return whether the captured image contains any visible pixels."""
+    return any(int(rgba[offset]) > 8 for offset in range(3, len(rgba), 4))
+
+
+def _locoland_begin_shadowcaster_exclusion(context, settings):
+    """Keep the shadowcaster out of renders while making it evaluable by depsgraph.
+
+    Geometry Nodes instances are not guaranteed to appear in the active
+    dependency graph when their instancer is hidden in the viewport.  A
+    shadowcaster therefore stays viewport-visible for the duration of the
+    export, but is excluded from the colour render with ``hide_render``.
+    Object, collection and view-layer visibility states are restored later.
+    """
+    shadowcaster = getattr(settings, "shadowcaster_object", None)
+    if _locoland_shadow_mode(settings) == "NONE" or shadowcaster is None:
+        return []
+
+    view_layer = getattr(context, "view_layer", None)
+    states = []
+    object_state_ids = set()
+    collection_state_ids = set()
+    layer_collection_state_ids = set()
+
+    def pointer_id(value):
+        try:
+            return int(value.as_pointer())
+        except Exception:
+            return id(value)
+
+    def remember_object(obj):
+        """Save all visibility flags for an object once."""
+        key = pointer_id(obj)
+        if key in object_state_ids:
+            return
+        object_state_ids.add(key)
+        try:
+            old_hide_render = bool(obj.hide_render)
+            old_hide_viewport = bool(obj.hide_viewport)
+            try:
+                old_hide_set = bool(obj.hide_get(view_layer=view_layer))
+            except TypeError:
+                old_hide_set = bool(obj.hide_get())
+            except Exception:
+                old_hide_set = False
+            states.append(("OBJECT", obj, old_hide_render, old_hide_viewport, old_hide_set))
+        except ReferenceError:
+            return
+
+    def set_object_visibility(obj, *, hide_render=None, hide_viewport=None, hide_set=None):
+        remember_object(obj)
+        try:
+            if hide_render is not None:
+                obj.hide_render = bool(hide_render)
+            if hide_viewport is not None:
+                obj.hide_viewport = bool(hide_viewport)
+            if hide_set is not None:
+                try:
+                    obj.hide_set(bool(hide_set), view_layer=view_layer)
+                except TypeError:
+                    obj.hide_set(bool(hide_set))
+        except ReferenceError:
+            pass
+
+    # Include the selected object and its hierarchy.  The hierarchy is
+    # important for instancers whose Geometry Nodes inputs are child objects.
+    targets = []
+    pending = [shadowcaster]
+    seen_objects = set()
+    while pending:
+        obj = pending.pop()
+        key = pointer_id(obj)
+        if key in seen_objects:
+            continue
+        seen_objects.add(key)
+        targets.append(obj)
+        try:
+            pending.extend(list(getattr(obj, "children", ())))
+        except ReferenceError:
+            pass
+
+    for obj in targets:
+        if getattr(obj, "type", "") in {"CAMERA", "LIGHT"}:
+            continue
+        # ``hide_render`` keeps the source out of the colour render.  The two
+        # viewport flags are deliberately cleared so evaluated modifiers and
+        # Geometry Nodes instances enter the VIEWPORT dependency graph.
+        set_object_visibility(
+            obj, hide_render=True, hide_viewport=False, hide_set=False
+        )
+
+    # An object can also be hidden through its collection or its active
+    # LayerCollection.  Reveal the least-hidden collection path containing the
+    # shadowcaster, while remembering every change for exact restoration.
+    target_collection_ids = set()
+    for obj in targets:
+        try:
+            for collection in obj.users_collection:
+                target_collection_ids.add(pointer_id(collection))
+        except (ReferenceError, AttributeError):
+            continue
+
+    collection_paths = {}
+    if view_layer is not None and target_collection_ids:
+        def walk_layer_collections(layer_collection, path):
+            current_path = path + (layer_collection,)
+            try:
+                collection = layer_collection.collection
+                collection_key = pointer_id(collection)
+                if collection_key in target_collection_ids:
+                    collection_paths.setdefault(collection_key, []).append(current_path)
+                children = list(layer_collection.children)
+            except (ReferenceError, AttributeError):
+                return
+            for child in children:
+                walk_layer_collections(child, current_path)
+
+        try:
+            walk_layer_collections(view_layer.layer_collection, ())
+        except (ReferenceError, AttributeError):
+            pass
+
+    if collection_paths:
+        def path_cost(path):
+            cost = 0
+            for layer_collection in path:
+                try:
+                    if bool(layer_collection.exclude):
+                        cost += 100
+                    if bool(layer_collection.hide_viewport):
+                        cost += 10
+                    if bool(layer_collection.collection.hide_viewport):
+                        cost += 10
+                except ReferenceError:
+                    cost += 1000
+            return cost
+
+        # A hierarchy may span several collections. Reveal one least-hidden
+        # path for every collection directly containing a source object.
+        paths_to_reveal = [
+            min(paths, key=path_cost) for paths in collection_paths.values() if paths
+        ]
+        for path in paths_to_reveal:
+            for layer_collection in path:
+                try:
+                    collection = layer_collection.collection
+                    collection_key = pointer_id(collection)
+                    if collection_key not in collection_state_ids and bool(collection.hide_viewport):
+                        collection_state_ids.add(collection_key)
+                        states.append(("COLLECTION", collection, bool(collection.hide_viewport)))
+                        collection.hide_viewport = False
+
+                    layer_key = pointer_id(layer_collection)
+                    old_hide_viewport = bool(layer_collection.hide_viewport)
+                    old_exclude = bool(layer_collection.exclude)
+                    if (old_hide_viewport or old_exclude) and layer_key not in layer_collection_state_ids:
+                        layer_collection_state_ids.add(layer_key)
+                        states.append(("LAYER_COLLECTION", layer_collection, old_hide_viewport, old_exclude))
+
+                    if old_exclude:
+                        # Enabling an excluded layer collection must not add
+                        # unrelated contents to the colour render. Hide all
+                        # objects in that collection from rendering only.
+                        try:
+                            collection_objects = list(collection.all_objects)
+                        except Exception:
+                            collection_objects = list(getattr(collection, "objects", ()))
+                        for collection_obj in collection_objects:
+                            set_object_visibility(collection_obj, hide_render=True)
+                        layer_collection.exclude = False
+                    if old_hide_viewport:
+                        layer_collection.hide_viewport = False
+                except ReferenceError:
+                    continue
+
+    try:
+        if view_layer is not None:
+            view_layer.update()
+        # Force dependency-graph refresh after changing visibility.  This is
+        # especially important for Geometry Nodes instancers.
+        context.evaluated_depsgraph_get()
+    except Exception:
+        pass
+    return states
+
+
+def _locoland_restore_shadowcaster_exclusion(context, states):
+    """Restore object, collection and view-layer visibility after export."""
+    states = list(states or ())
+
+    # Restore objects while temporarily revealed collections are still in the
+    # view layer. This keeps hide_set() valid for objects from excluded layers.
+    for state in states:
+        try:
+            if state[0] == "OBJECT":
+                _kind, obj, old_hide_render, old_hide_viewport, old_hide_set = state
+                obj.hide_render = old_hide_render
+                obj.hide_viewport = old_hide_viewport
+                try:
+                    obj.hide_set(old_hide_set, view_layer=context.view_layer)
+                except TypeError:
+                    obj.hide_set(old_hide_set)
+                except Exception:
+                    pass
+            elif len(state) == 2:
+                # Backward compatibility with a state tuple from an already
+                # running pre-fix operator during add-on reload.
+                obj, old_hide_render = state
+                obj.hide_render = old_hide_render
+        except (ReferenceError, RuntimeError):
+            pass
+
+    # Then restore collection and LayerCollection visibility in reverse order.
+    for state in reversed(states):
+        try:
+            if state[0] == "COLLECTION":
+                _kind, collection, old_hide_viewport = state
+                collection.hide_viewport = old_hide_viewport
+            elif state[0] == "LAYER_COLLECTION":
+                _kind, layer_collection, old_hide_viewport, old_exclude = state
+                layer_collection.hide_viewport = old_hide_viewport
+                layer_collection.exclude = old_exclude
+        except (ReferenceError, RuntimeError):
+            pass
+
+    try:
+        context.view_layer.update()
+        context.evaluated_depsgraph_get()
+    except Exception:
+        pass
+
+
+def _locoland_once_report_callback(callback):
+    """Wrap an operator report method so identical warnings appear once per export."""
+    seen = set()
+
+    def report_once(levels, message):
+        key = (tuple(sorted(str(level) for level in levels)), str(message))
+        if key in seen:
+            return False
+        seen.add(key)
+        callback(levels, message)
+        return True
+
+    return report_once
+
+
+def _locoland_capture_shadow_points(
+    context, settings, rgba, shadow_z_words, width, height, *,
+    temp_dir=None, token="frame", export_objects=None, report_callback=None,
+):
+    """Generate VID shadow points using geometry or validated render buffers."""
+    mode = _locoland_shadow_mode(settings)
+    if mode == "NONE":
+        return []
+
+    def emit_warning(message):
+        should_log = True
+        if report_callback is not None:
+            try:
+                should_log = bool(
+                    report_callback({"WARNING"}, _compact_status_message(message))
+                )
+            except Exception:
+                should_log = True
+        if should_log:
+            _append_log(settings, message)
+
+    shadowcaster = getattr(settings, "shadowcaster_object", None)
+    if mode == "SHADOW_VOLUME":
+        from .vid.shadow_volume import build_shadow_points_from_scene
+
+        # A Shadowcaster is a geometry source in Shadow Volume mode, not a
+        # render proxy. Include its hierarchy (and Geometry Nodes instances
+        # generated by it) while keeping it hidden from the colour render.
+        geometry_objects = export_objects
+        if shadowcaster is not None:
+            geometry_objects = []
+            pending = [shadowcaster]
+            seen = set()
+            while pending:
+                obj = pending.pop(0)
+                try:
+                    pointer = obj.as_pointer()
+                except ReferenceError:
+                    continue
+                if pointer in seen:
+                    continue
+                seen.add(pointer)
+                geometry_objects.append(obj)
+                pending.extend(list(getattr(obj, "children", ())))
+
+        points = build_shadow_points_from_scene(
+            context,
+            width,
+            height,
+            export_objects=geometry_objects,
+            warning_callback=emit_warning,
+        )
+        source = "selected Shadowcaster geometry" if shadowcaster is not None else "evaluated export geometry"
+        _append_log(settings, f"Shadow Volume generated {len(points)} point(s) from {source}")
+        return points
+
+    # Alpha-Based keeps the validated Position/Depth path. A selected
+    # Shadowcaster is rendered separately so its visibility mask and height
+    # samples replace those from the regular colour object.
+    shadow_rgba = rgba
+    shadow_z_buffer = shadow_z_words
+    shadow_width = int(width)
+    shadow_height = int(height)
+    if shadowcaster is not None:
+        from .render.shadow_capture import capture_shadowcaster_buffers
+        shadow_width, shadow_height, shadow_rgba, shadow_z_buffer, shadow_warnings = capture_shadowcaster_buffers(
+            context, shadowcaster, temp_dir=temp_dir, token=token
+        )
+        for warning in shadow_warnings:
+            emit_warning(warning)
+        _append_log(
+            settings,
+            f"Shadowcaster captured: mode={mode}; size={shadow_width}x{shadow_height}; "
+            f"Validated_Position_bytes={len(shadow_z_buffer)}",
+        )
+
+    if not _locoland_has_visible_alpha(shadow_rgba):
+        return []
+    if shadow_z_buffer is None:
+        raise RuntimeError(
+            "Alpha-Based requires validated Position/Depth data or a Shadowcaster Object"
+        )
+
+    from .vid.shadow_points import build_shadow_points
+    points = build_shadow_points(
+        shadow_width, shadow_height, shadow_rgba, shadow_z_buffer
+    )
+    source = "Shadowcaster render" if shadowcaster is not None else "main alpha/Position buffers"
+    _append_log(settings, f"Alpha-Based generated {len(points)} point(s) from {source}")
+    return points
 
 
 
@@ -677,6 +1037,7 @@ class LocolandVID_OT_export_current_frame:
         progress_started = False
         success = False
         position_session = None
+        shadowcaster_states = []
         export_temp_dir = None
         try:
             from .render.temp import create_export_temp_dir
@@ -692,23 +1053,27 @@ class LocolandVID_OT_export_current_frame:
             if not objs:
                 raise RuntimeError("No export objects found")
             isolation = _begin_object_core_isolation(context, settings, objs)
+            shadowcaster_states = _locoland_begin_shadowcaster_exclusion(context, settings)
             _append_log(settings, "Camera framing: selected camera prepared; no per-frame recenter")
             _append_log(settings, f"Rendering current frame, size={context.scene.render.resolution_x}x{context.scene.render.resolution_y}, camera={context.scene.camera.name if context.scene.camera else 'None'}")
             needs_z = _locoland_should_capture_z_words(settings)
-            if needs_z:
+            needs_position = _locoland_should_capture_main_position(settings)
+            needs_shadowcaster_render = (
+                _locoland_shadow_mode(settings) == "ALPHA_BASED"
+                and getattr(settings, "shadowcaster_object", None) is not None
+            )
+            if needs_position:
                 from .render.depth_capture import begin_position_pass_capture
                 position_session = begin_position_pass_capture(
                     context, temp_dir=export_temp_dir, token="current_frame"
                 )
             _update_export_progress(context, settings, 1, 4, "Rendering color and Position passes")
-            # Object with Z needs a fresh render so its Position data is emitted
-            # alongside color, even when Render before export is disabled.
             width, height, rgba, edge_report = _render_current_rgba(
                 context, frame_index=0,
-                do_render=(bool(settings.render_before_export) or needs_z),
-                unpremultiply=not needs_z,
-                external_exr_dir=(position_session.get("tmpdir") if needs_z else None),
-                external_exr_prefix=(position_session.get("color_prefix") if needs_z else None),
+                do_render=(bool(settings.render_before_export) or needs_position or needs_shadowcaster_render),
+                unpremultiply=not needs_position,
+                external_exr_dir=(position_session.get("tmpdir") if needs_position else None),
+                external_exr_prefix=(position_session.get("color_prefix") if needs_position else None),
                 temp_dir=export_temp_dir,
                 temp_prefix="color_current_frame",
             )
@@ -716,19 +1081,41 @@ class LocolandVID_OT_export_current_frame:
             _append_log(settings, f"Render captured: {width}x{height}, bytes={len(rgba)}, attempt={edge_report.get('attempt', 1)}/{edge_report.get('guard_attempts', 1)}, auto_expand_removed=1 expanded={edge_report.get('expanded_count', 0)}")
             _warn_capture_edges(settings, edge_report, self.report)
             z_frames = None
-            if needs_z:
-                from .render.depth_capture import finish_position_pass_capture
-                zres = finish_position_pass_capture(context, position_session, rgba)
-                position_session = None
-                for warning in zres.warnings:
-                    _append_log(settings, warning)
-                    self.report({"WARNING"}, _compact_status_message(warning))
-                _append_log(settings, f"Inline VID-Z captured from Position: min={zres.min_z_word}, max={zres.max_z_word}")
-                z_frames = [zres.z_words]
+            main_z_words = None
+            main_shadow_z_words = None
+            if position_session is not None:
+                if _locoland_has_visible_alpha(rgba):
+                    from .render.depth_capture import finish_position_pass_capture
+                    zres = finish_position_pass_capture(context, position_session, rgba)
+                    position_session = None
+                    main_z_words = zres.z_words
+                    main_shadow_z_words = zres.shadow_z_words
+                    for warning in zres.warnings:
+                        _append_log(settings, warning)
+                        self.report({"WARNING"}, _compact_status_message(warning))
+                    if needs_z:
+                        if main_z_words is None:
+                            raise RuntimeError("Object with Z did not produce Position depth data")
+                        _append_log(settings, f"Inline VID-Z captured from Position: min={zres.min_z_word}, max={zres.max_z_word}")
+                        z_frames = [main_z_words]
+                else:
+                    from .render.depth_capture import cancel_position_pass_capture
+                    cancel_position_pass_capture(position_session)
+                    position_session = None
+                    if needs_z:
+                        z_frames = [bytes(width * height * 2)]
+            shadow_frames = None
+            if _locoland_shadow_points_enabled(settings):
+                shadow_frames = [_locoland_capture_shadow_points(
+                    context, settings, rgba, main_shadow_z_words, width, height,
+                    temp_dir=export_temp_dir, token="current_frame", export_objects=objs,
+                    report_callback=_locoland_once_report_callback(self.report),
+                )]
             _update_export_progress(context, settings, 3, 4, "Writing VID")
             result = write_locoland_vid(
                 path, settings, [rgba], width, height,
-                zword_frames=z_frames, temp_dir=export_temp_dir,
+                zword_frames=z_frames, shadow_point_frames=shadow_frames,
+                temp_dir=export_temp_dir,
             )
             _verify_vid_output_written(settings, result)
             for w in result.warnings:
@@ -750,6 +1137,10 @@ class LocolandVID_OT_export_current_frame:
                     cancel_position_pass_capture(position_session)
                 except Exception as cleanup_exc:
                     _log_script_exception("Current-frame Position-session cleanup", cleanup_exc, settings)
+            try:
+                _locoland_restore_shadowcaster_exclusion(context, shadowcaster_states)
+            except Exception as cleanup_exc:
+                _log_script_exception("Current-frame shadowcaster exclusion restoration", cleanup_exc, settings)
             try:
                 _restore_object_core_isolation(context, isolation)
             except Exception as cleanup_exc:
@@ -786,6 +1177,7 @@ class LocolandVID_OT_render_directions:
             return {"CANCELLED"}
         wm = context.window_manager
         isolation = []
+        shadowcaster_states = []
         progress_started = False
         success = False
         rig_anim_guard = []
@@ -831,10 +1223,13 @@ class LocolandVID_OT_render_directions:
             fixed_scene_frame = int(getattr(context.scene, "frame_current", old_scene_frame))
             _append_log(settings, f"Direction export source: ordinary VID; fixed scene frame {fixed_scene_frame}; LocolandCameraPivot rotates for all {count} directions.")
             isolation = _begin_object_core_isolation(context, settings, frame_objects)
+            shadowcaster_states = _locoland_begin_shadowcaster_exclusion(context, settings)
             frames = []
             z_frames = []
+            shadow_frames = [] if _locoland_shadow_points_enabled(settings) else None
             width = height = None
             wm.progress_begin(0, count)
+            shadow_warning_reporter = _locoland_once_report_callback(self.report)
             for i in range(count):
                 wm.progress_update(i)
                 _update_export_progress(context, settings, i, max(1, count + 1), f"Rendering direction {i + 1}/{count}")
@@ -856,8 +1251,9 @@ class LocolandVID_OT_render_directions:
                 _append_log(settings, f"Camera framing: no per-direction recenter for exported dir {i + 1}/{count}")
                 direction_position_session = None
                 needs_z = _locoland_should_capture_z_words(settings)
+                needs_position = _locoland_should_capture_main_position(settings)
                 try:
-                    if needs_z:
+                    if needs_position:
                         from .render.depth_capture import begin_position_pass_capture
                         direction_position_session = begin_position_pass_capture(
                             context, temp_dir=export_temp_dir, token=f"direction_{i + 1:03d}"
@@ -866,12 +1262,12 @@ class LocolandVID_OT_render_directions:
                         context,
                         frame_index=i,
                         do_render=True,
-                        unpremultiply=not needs_z,
+                        unpremultiply=not needs_position,
                         external_exr_dir=(
-                            direction_position_session.get("tmpdir") if needs_z else None
+                            direction_position_session.get("tmpdir") if needs_position else None
                         ),
                         external_exr_prefix=(
-                            direction_position_session.get("color_prefix") if needs_z else None
+                            direction_position_session.get("color_prefix") if needs_position else None
                         ),
                         temp_dir=export_temp_dir,
                         temp_prefix=f"color_direction_{i + 1:03d}",
@@ -883,15 +1279,36 @@ class LocolandVID_OT_render_directions:
                     elif width != w or height != h:
                         raise RuntimeError("Render resolution changed during direction sequence")
                     frames.append(rgba)
-                    if needs_z:
-                        from .render.depth_capture import finish_position_pass_capture
-                        zres = finish_position_pass_capture(context, direction_position_session, rgba)
-                        direction_position_session = None
-                        for warning in zres.warnings:
-                            _append_log(settings, warning)
-                            self.report({"WARNING"}, _compact_status_message(warning))
-                        z_frames.append(zres.z_words)
-                        _append_log(settings, f"Captured Position Z direction {i + 1}/{count}: min={zres.min_z_word}, max={zres.max_z_word}")
+                    main_z_words = None
+                    main_shadow_z_words = None
+                    if direction_position_session is not None:
+                        if _locoland_has_visible_alpha(rgba):
+                            from .render.depth_capture import finish_position_pass_capture
+                            zres = finish_position_pass_capture(context, direction_position_session, rgba)
+                            direction_position_session = None
+                            main_z_words = zres.z_words
+                            main_shadow_z_words = zres.shadow_z_words
+                            for warning in zres.warnings:
+                                _append_log(settings, warning)
+                                self.report({"WARNING"}, _compact_status_message(warning))
+                            if needs_z:
+                                if main_z_words is None:
+                                    raise RuntimeError(f"Direction {i + 1} did not produce Position depth data")
+                                z_frames.append(main_z_words)
+                                _append_log(settings, f"Captured Position Z direction {i + 1}/{count}: min={zres.min_z_word}, max={zres.max_z_word}")
+                        else:
+                            from .render.depth_capture import cancel_position_pass_capture
+                            cancel_position_pass_capture(direction_position_session)
+                            direction_position_session = None
+                            if needs_z:
+                                z_frames.append(bytes(w * h * 2))
+                    if shadow_frames is not None:
+                        shadow_frames.append(_locoland_capture_shadow_points(
+                            context, settings, rgba, main_shadow_z_words, w, h,
+                            temp_dir=export_temp_dir, token=f"direction_{i + 1:03d}",
+                            export_objects=frame_objects,
+                            report_callback=shadow_warning_reporter,
+                        ))
                 finally:
                     if direction_position_session is not None:
                         try:
@@ -903,7 +1320,8 @@ class LocolandVID_OT_render_directions:
             _update_export_progress(context, settings, count, max(1, count + 1), "Writing VID")
             result = write_locoland_vid(
                 path, settings, frames, width, height,
-                zword_frames=(z_frames if z_frames else None), temp_dir=export_temp_dir,
+                zword_frames=(z_frames if z_frames else None),
+                shadow_point_frames=shadow_frames, temp_dir=export_temp_dir,
             )
             _verify_vid_output_written(settings, result)
             for wmsg in result.warnings:
@@ -919,6 +1337,10 @@ class LocolandVID_OT_render_directions:
             self.report({"ERROR"}, f"Direction export failed: {exc}")
             return {"CANCELLED"}
         finally:
+            try:
+                _locoland_restore_shadowcaster_exclusion(context, shadowcaster_states)
+            except Exception as cleanup_exc:
+                _log_script_exception("Direction shadowcaster exclusion restoration", cleanup_exc, settings)
             try:
                 _restore_object_core_isolation(context, isolation)
             except Exception as cleanup_exc:
@@ -1031,6 +1453,12 @@ class LocolandVID_OT_render_animation:
         self._frame_index = 0
         self._rgba_frames = []
         self._zword_frames = [] if _locoland_should_capture_z_words(settings) else None
+        self._needs_main_position = _locoland_should_capture_main_position(settings)
+        self._shadow_point_frames = [] if _locoland_shadow_points_enabled(settings) else None
+        self._shadow_volume_report_callback = _locoland_once_report_callback(self.report)
+        # Filled after resolving the export scope below.  Resolving it here
+        # would leave ``export_objects`` undefined on the first animation start.
+        self._shadow_volume_objects = []
         self._width = None
         self._height = None
         self._old_frame = int(scene.frame_current)
@@ -1039,6 +1467,7 @@ class LocolandVID_OT_render_animation:
         self._timer = None
         self._window_manager = context.window_manager
         self._isolation = []
+        self._shadowcaster_states = []
         # Blender 5.3 TIMER events may not expose an ``event.timer`` handle.
         # Throttle accepted TIMER events by monotonic time as a cross-version
         # fallback while retaining handle filtering on versions that provide it.
@@ -1068,7 +1497,9 @@ class LocolandVID_OT_render_animation:
             export_objects = _resolve_export_objects(context, settings)
             if not export_objects:
                 raise RuntimeError("No export objects found")
+            self._shadow_volume_objects = list(export_objects)
             self._isolation = _begin_object_core_isolation(context, settings, export_objects)
+            self._shadowcaster_states = _locoland_begin_shadowcaster_exclusion(context, settings)
             self._timer = self._window_manager.event_timer_add(0.05, window=context.window)
             self._window_manager.modal_handler_add(self)
             self._start_next_frame(context)
@@ -1132,7 +1563,7 @@ class LocolandVID_OT_render_animation:
         self._scene.frame_set(frame_number)
         context.view_layer.update()
         try:
-            if self._zword_frames is not None:
+            if self._needs_main_position:
                 from .render.depth_capture import begin_position_pass_capture
                 self._position_session = begin_position_pass_capture(
                     context, temp_dir=self._export_temp_dir, token=token
@@ -1175,19 +1606,41 @@ class LocolandVID_OT_render_animation:
             raise RuntimeError("Render resolution changed during animation capture")
 
         frame_index = self._frame_index
-        if self._zword_frames is not None:
-            # Position was emitted by the same Cycles render as the color frame.
-            from .render.depth_capture import finish_position_pass_capture
-            if self._position_session is None:
-                raise RuntimeError("Position pass session is missing for this animation frame")
-            z_result = finish_position_pass_capture(context, self._position_session, rgba)
-            self._position_session = None
-            for warning in z_result.warnings:
-                _append_log(self._settings, warning)
-                self.report({"WARNING"}, _compact_status_message(warning))
-            if z_result.z_words is None:
-                raise RuntimeError("Object with Z did not produce Position depth data for the current animation frame")
-            self._zword_frames.append(z_result.z_words)
+        main_z_words = None
+        main_shadow_z_words = None
+        if self._needs_main_position and self._position_session is None:
+            raise RuntimeError("Position pass session is missing for this animation frame")
+        if self._position_session is not None:
+            from .render.depth_capture import (
+                cancel_position_pass_capture,
+                finish_position_pass_capture,
+            )
+            if _locoland_has_visible_alpha(rgba):
+                z_result = finish_position_pass_capture(context, self._position_session, rgba)
+                self._position_session = None
+                main_z_words = z_result.z_words
+                main_shadow_z_words = z_result.shadow_z_words
+                for warning in z_result.warnings:
+                    _append_log(self._settings, warning)
+                    self.report({"WARNING"}, _compact_status_message(warning))
+                if self._zword_frames is not None:
+                    if main_z_words is None:
+                        raise RuntimeError("Object with Z did not produce Position depth data for this animation frame")
+                    self._zword_frames.append(main_z_words)
+            else:
+                cancel_position_pass_capture(self._position_session)
+                self._position_session = None
+                if self._zword_frames is not None:
+                    self._zword_frames.append(bytes(width * height * 2))
+
+        if self._shadow_point_frames is not None:
+            self._shadow_point_frames.append(_locoland_capture_shadow_points(
+                context, self._settings, rgba, main_shadow_z_words, width, height,
+                temp_dir=self._export_temp_dir,
+                token=f"frame_{int(self._frames[frame_index]):06d}",
+                export_objects=getattr(self, "_shadow_volume_objects", None),
+                report_callback=getattr(self, "_shadow_volume_report_callback", self.report),
+            ))
 
         self._rgba_frames.append(rgba)
         self._frame_index += 1
@@ -1233,6 +1686,7 @@ class LocolandVID_OT_render_animation:
             self._width,
             self._height,
             zword_frames=self._zword_frames,
+            shadow_point_frames=self._shadow_point_frames,
             temp_dir=self._export_temp_dir,
         )
         _verify_vid_output_written(self._settings, result)
@@ -1283,6 +1737,11 @@ class LocolandVID_OT_render_animation:
                 self._position_session = None
         except Exception as cleanup_exc:
             _log_script_exception("Animation Position-session cleanup", cleanup_exc, getattr(self, "_settings", None))
+        try:
+            _locoland_restore_shadowcaster_exclusion(context, getattr(self, "_shadowcaster_states", []))
+            self._shadowcaster_states = []
+        except Exception as cleanup_exc:
+            _log_script_exception("Animation shadowcaster exclusion cleanup", cleanup_exc, getattr(self, "_settings", None))
         try:
             _restore_object_core_isolation(context, getattr(self, "_isolation", []))
             self._isolation = []

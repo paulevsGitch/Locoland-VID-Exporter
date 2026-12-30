@@ -19,6 +19,7 @@ class ZCaptureResult:
     width: int
     height: int
     z_words: bytearray
+    shadow_z_words: bytearray | None = None
     warnings: list[str] = field(default_factory=list)
     near: float = 0.0
     far: float = 0.0
@@ -28,11 +29,19 @@ class ZCaptureResult:
 
 
 def _pack_zword_from_depth(depth_pixels: float) -> int:
-    """Pack projected world height in pixels using the legacy VID-Z scale."""
+    """Pack signed projected world height using the legacy VID-Z scale.
+
+    VID stores this value as an unsigned WORD whose decoded signed height is
+    ``word / 8 - 128``. Negative heights are representable and must not be
+    clamped to the ground plane before packing.
+    """
     if not math.isfinite(depth_pixels):
         return 0
-    value = max(0.0, float(depth_pixels))
-    return max(0, min(65535, int(math.floor(value * 8.0 + 1024.0))))
+    raw_word = int(math.floor(float(depth_pixels) * 8.0 + 1024.0))
+    # Reserve WORD zero as the invalid-sample sentinel used by shadow_z_words.
+    # The lowest representable signed height (-128) therefore uses WORD one;
+    # it decodes to the same integer height after dropping the three fraction bits.
+    return max(1, min(65535, raw_word))
 
 
 def _source_alpha_visible(source_rgba: bytes | bytearray | None, pixel_index: int, threshold: int = 8) -> bool:
@@ -50,40 +59,68 @@ def _fill_missing_depths_nearest(
     height: int,
     visible: bytes | bytearray,
     depths: list[float],
+    valid_samples: bytes | bytearray,
     fallback_depth: float,
-    max_radius: int = 4,
+    max_radius: int = 8,
 ) -> tuple[int, int]:
-    """Fill visible edge pixels where the non-antialiased Position pass has no sample."""
-    total = min(width * height, len(depths), len(visible))
+    """Fill visible pixels without a valid Position/Depth sample.
+
+    A world height of zero is valid, so sample validity must never be inferred
+    from the height value itself. It is determined by the independent camera
+    Depth pass and supplied through ``valid_samples``.
+    """
+    total = min(width * height, len(depths), len(visible), len(valid_samples))
     valid = [False] * total
     for i in range(total):
         value = float(depths[i])
-        # Zero is a valid height on the world ground plane.
-        valid[i] = bool(visible[i]) and math.isfinite(value) and value >= 0.0
+        valid[i] = (
+            bool(visible[i])
+            and bool(valid_samples[i])
+            and math.isfinite(value)
+        )
 
+    # Keep the original samples immutable as sources. Otherwise an early
+    # nearest-neighbour replacement can become the source for a later pixel,
+    # allowing one invalid area to propagate arbitrarily far across the frame.
+    source_valid = valid[:]
     nearest_count = 0
     fallback_count = 0
+    radius_limit = max(1, int(max_radius))
     for i in range(total):
         if not visible[i] or valid[i]:
             continue
         x = i % width
         y = i // width
         chosen = None
-        for radius in range(1, max(1, int(max_radius)) + 1):
-            samples = []
+        for radius in range(1, radius_limit + 1):
+            nearest_distance = float("inf")
+            nearest_values = []
             for yy in range(max(0, y - radius), min(height - 1, y + radius) + 1):
                 for xx in range(max(0, x - radius), min(width - 1, x + radius) + 1):
                     if max(abs(xx - x), abs(yy - y)) != radius:
                         continue
                     ni = yy * width + xx
-                    if ni < total and valid[ni]:
-                        samples.append(float(depths[ni]))
-            if samples:
-                chosen = sum(samples) / len(samples)
+                    if ni >= total or not source_valid[ni]:
+                        continue
+                    distance = (xx - x) ** 2 + (yy - y) ** 2
+                    if distance < nearest_distance:
+                        nearest_distance = distance
+                        nearest_values = [float(depths[ni])]
+                    elif distance == nearest_distance:
+                        nearest_values.append(float(depths[ni]))
+            if nearest_values:
+                # Median avoids averaging unrelated foreground/background layers
+                # when several equally close samples surround a missing pixel.
+                nearest_values.sort()
+                middle = len(nearest_values) // 2
+                if len(nearest_values) & 1:
+                    chosen = nearest_values[middle]
+                else:
+                    chosen = 0.5 * (nearest_values[middle - 1] + nearest_values[middle])
                 nearest_count += 1
                 break
         if chosen is None:
-            chosen = max(0.0, float(fallback_depth))
+            chosen = float(fallback_depth)
             fallback_count += 1
         depths[i] = float(chosen)
         valid[i] = True
@@ -178,8 +215,8 @@ def _configure_file_output_node(
 ):
     """Configure an RGBA OpenEXR output socket on Blender 5.x or older APIs."""
     # Blender 5.0+ replaced the old File Slots collection with dynamic output
-    # items. A color socket stores the compositor's clamped Position.Z in the
-    # blue channel of a conventional RGBA EXR, which Blender can load directly.
+    # items. A color socket stores camera Depth and raw world Position.Z in
+    # the red and blue channels of a 32-bit RGBA EXR.
     output_items = getattr(file_out, "file_output_items", None)
     if output_items is not None:
         try:
@@ -407,22 +444,25 @@ def _camera_world_z_to_screen_scale(scene, camera, height: int) -> float:
     return world_z_projection * float(height) / frame_height
 
 
-def _position_exr_pixels_top_to_bottom(image, width: int, height: int) -> list[float]:
-    """Read clamped world-Z from the compositor-packed EXR blue channel."""
+def _position_exr_pixels_top_to_bottom(image, width: int, height: int) -> tuple[list[float], list[float]]:
+    """Read camera Depth (red) and raw world Position.Z (blue) from the EXR."""
     pixels = list(image.pixels[:])
     expected = width * height * 4
     if len(pixels) < expected:
         raise RuntimeError(
-            f"Position pass EXR buffer is too short: got {len(pixels)}, expected {expected}"
+            f"Position/Depth EXR buffer is too short: got {len(pixels)}, expected {expected}"
         )
 
-    out = [0.0] * (width * height)
+    world_z = [float("nan")] * (width * height)
+    camera_depth = [0.0] * (width * height)
     for y in range(height):
         source_y = height - 1 - y  # Blender Image pixels are bottom-to-top.
         for x in range(width):
-            index = (source_y * width + x) * 4
-            out[y * width + x] = float(pixels[index + 2])
-    return out
+            source_index = (source_y * width + x) * 4
+            target_index = y * width + x
+            camera_depth[target_index] = float(pixels[source_index])
+            world_z[target_index] = float(pixels[source_index + 2])
+    return world_z, camera_depth
 
 
 def begin_position_pass_capture(
@@ -467,16 +507,19 @@ def begin_position_pass_capture(
         "added_nodes": [],
         "added_interface_sockets": [],
         "old_pass_position": getattr(view_layer, "use_pass_position", None),
+        "old_pass_z": getattr(view_layer, "use_pass_z", None),
         "old_alpha_threshold": getattr(view_layer, "pass_alpha_threshold", None),
         "old_use_compositing": getattr(scene.render, "use_compositing", None),
     }
 
     try:
         view_layer.use_pass_position = True
-        # Position is written only for surfaces with opacity >= 0.5. More
-        # transparent surfaces are skipped until a sufficiently opaque surface
-        # is found; fully transparent surfaces therefore do not contribute Z.
-        view_layer.pass_alpha_threshold = 0.5
+        view_layer.use_pass_z = True
+        # Position/Depth are non-antialiased data passes. Use a low, non-zero
+        # threshold so partially transparent foliage layers still contribute,
+        # while fully transparent texels in leaf cards are skipped. The final
+        # shadow mask is intersected with Combined alpha separately.
+        view_layer.pass_alpha_threshold = 1.0 / 255.0
         scene.render.use_compositing = True
         try:
             view_layer.update()
@@ -506,10 +549,11 @@ def begin_position_pass_capture(
         except Exception:
             pass
 
-        # The compositor extracts world Position.Z, clamps it to max(Z, 0),
-        # and places that scalar in the blue channel of a normal RGBA EXR.
-        # This avoids multilayer-vector EXR readback ambiguity and makes the
-        # required depth transformation explicit in the compositor graph.
+        # The compositor extracts the raw world Position.Z and places it in
+        # the blue channel of an RGBA EXR; camera Depth is stored in red.
+        # Keep Position.Z unclamped here so NaN/Inf and negative values remain
+        # detectable during Python validation instead of being hidden by a
+        # compositor MAXIMUM node.
         # Blender 5.0+ moved common vector/math nodes out of the compositor-
         # specific namespace. These shared ShaderNode classes are valid inside
         # CompositorNodeTree and replace the removed CompositorNodeSeparateXYZ
@@ -517,11 +561,6 @@ def begin_position_pass_capture(
         separate_node = tree.nodes.new(type="ShaderNodeSeparateXYZ")
         session["added_nodes"].append(separate_node)
         separate_node.label = "World Position XYZ"
-        maximum_node = tree.nodes.new(type="ShaderNodeMath")
-        session["added_nodes"].append(maximum_node)
-        maximum_node.operation = "MAXIMUM"
-        maximum_node.inputs[1].default_value = 0.0
-        maximum_node.label = "max(Z, 0)"
         # Combine Color remains a compositor-specific image node. It packs the
         # scalar depth into the blue channel of an RGBA OpenEXR output.
         combine_node = tree.nodes.new(type="CompositorNodeCombineColor")
@@ -545,17 +584,24 @@ def begin_position_pass_capture(
         _configure_exr_rgba_output(output_node)
 
         position_socket = render_layer_node.outputs.get("Position")
-        if position_socket is None:
+        depth_socket = render_layer_node.outputs.get("Depth")
+        if position_socket is None or depth_socket is None:
             available = ", ".join(socket.name for socket in render_layer_node.outputs)
+            missing = []
+            if position_socket is None:
+                missing.append("Position")
+            if depth_socket is None:
+                missing.append("Depth")
             raise RuntimeError(
-                "Render Layers node has no Position output after enabling the pass; "
-                f"available outputs: {available}"
+                "Render Layers node has no " + " and ".join(missing)
+                + " output after enabling the passes; available outputs: " + available
             )
         z_socket = separate_node.outputs.get("Z")
+        red_socket = combine_node.inputs.get("Red")
         blue_socket = combine_node.inputs.get("Blue")
         combine_output = combine_node.outputs[0] if len(combine_node.outputs) else None
-        if z_socket is None or blue_socket is None or combine_output is None:
-            raise RuntimeError("Could not build the Position Z compositor channel graph")
+        if z_socket is None or red_socket is None or blue_socket is None or combine_output is None:
+            raise RuntimeError("Could not build the Position/Depth compositor channel graph")
         vector_input = separate_node.inputs.get("Vector")
         if vector_input is None:
             vector_input = separate_node.inputs[0]
@@ -563,10 +609,10 @@ def begin_position_pass_capture(
             tree.links.new(position_socket, vector_input)
         )
         session["added_links"].append(
-            tree.links.new(z_socket, maximum_node.inputs[0])
+            tree.links.new(depth_socket, red_socket)
         )
         session["added_links"].append(
-            tree.links.new(maximum_node.outputs[0], blue_socket)
+            tree.links.new(z_socket, blue_socket)
         )
         session["added_links"].append(
             tree.links.new(combine_output, target_socket)
@@ -637,6 +683,9 @@ def _cleanup_position_pass_capture(session: dict) -> None:
             old = session.get("old_pass_position")
             if old is not None:
                 view_layer.use_pass_position = old
+            old = session.get("old_pass_z")
+            if old is not None:
+                view_layer.use_pass_z = old
             old = session.get("old_alpha_threshold")
             if old is not None:
                 view_layer.pass_alpha_threshold = old
@@ -712,7 +761,9 @@ def finish_position_pass_capture(
                 f"Position pass size mismatch: got {image_width}x{image_height}, "
                 f"expected {width}x{height}"
             )
-        world_z_values = _position_exr_pixels_top_to_bottom(image, width, height)
+        world_z_values, camera_depth_values = _position_exr_pixels_top_to_bottom(
+            image, width, height
+        )
 
         visible = bytearray(width * height)
         for index in range(width * height):
@@ -725,58 +776,111 @@ def finish_position_pass_capture(
         if camera is None:
             raise RuntimeError("No active camera after Position pass render")
         pixels_per_world_z = _camera_world_z_to_screen_scale(scene, camera, height)
-        depths = [0.0] * (width * height)
+        depths = [float("nan")] * (width * height)
+        valid_samples = bytearray(width * height)
         valid_depths = []
         invalid_visible_count = 0
+        clip_end = float(getattr(camera.data, "clip_end", 0.0))
+        max_camera_depth = clip_end * 1.001 if math.isfinite(clip_end) and clip_end > 0.0 else float("inf")
         for index, world_z in enumerate(world_z_values):
             if not visible[index]:
                 continue
-            if not math.isfinite(world_z):
+            camera_depth = float(camera_depth_values[index])
+            has_surface = (
+                math.isfinite(camera_depth)
+                and camera_depth > 0.0
+                and camera_depth <= max_camera_depth
+            )
+            if not has_surface or not math.isfinite(world_z):
                 invalid_visible_count += 1
                 continue
-            # The VID ground plane is world Z = 0. Negative heights clamp to it.
-            world_height = max(float(world_z), 0.0)
-            projected_height = world_height * pixels_per_world_z
+            # The independent camera Depth pass distinguishes a real surface
+            # at world Z=0 from the zero-valued Position background. Do not infer
+            # validity from world_z alone: both cases can numerically be zero.
+            # Preserve signed world heights. The VID shadow-point fields are
+            # signed shorts, and the packed Z word uses an offset of 128; a
+            # point below world Z=0 must not collapse to Z=0.
+            projected_height = float(world_z) * pixels_per_world_z
             depths[index] = projected_height
+            valid_samples[index] = 1
             valid_depths.append(projected_height)
 
         if not valid_depths:
-            raise RuntimeError("Position pass contained no finite world-Z samples on visible pixels")
+            raise RuntimeError(
+                "Position/Depth passes contained no valid surface samples on visible pixels. "
+                "Check the render engine and the material alpha threshold."
+            )
 
         average_depth = sum(valid_depths) / len(valid_depths)
+
+        # Keep two independent buffers. Inline VID-Z historically expects a
+        # value for every Combined-visible pixel, so its legacy edge/fallback
+        # filling is retained. Shadow geometry must be stricter: only a pixel
+        # with an actual Depth hit and a finite Position.Z may contribute a
+        # contour vertex. Never inject an average/fabricated height into this
+        # second buffer, because a single false vertex can create a long shadow
+        # triangle in the game's extrusion pass.
+        inline_depths = list(depths)
         nearest_count, fallback_count = _fill_missing_depths_nearest(
-            width, height, visible, depths, average_depth, max_radius=4
+            width, height, visible, inline_depths, valid_samples,
+            average_depth, max_radius=8
         )
 
         z_words = bytearray(width * height * 2)
+        shadow_z_words = bytearray(width * height * 2)
         min_word = 65535
         max_word = 0
         written = 0
+        shadow_written = 0
         for index, is_visible in enumerate(visible):
             if not is_visible:
                 continue
-            value = depths[index]
-            if not math.isfinite(value) or value < 0.0:
-                value = average_depth
-            word = _pack_zword_from_depth(value)
-            z_words[index * 2] = word & 0xFF
-            z_words[index * 2 + 1] = (word >> 8) & 0xFF
-            min_word = min(min_word, word)
-            max_word = max(max_word, word)
+
+            inline_value = inline_depths[index]
+            if not math.isfinite(inline_value):
+                inline_value = average_depth
+            inline_word = _pack_zword_from_depth(inline_value)
+            z_words[index * 2] = inline_word & 0xFF
+            z_words[index * 2 + 1] = (inline_word >> 8) & 0xFF
+            min_word = min(min_word, inline_word)
+            max_word = max(max_word, inline_word)
             written += 1
 
+            # This word is deliberately left at zero unless both independent
+            # render passes confirm a surface and Position.Z is finite. A real
+            # surface at world Z=0 remains valid (and packs to word 1024).
+            if (
+                valid_samples[index]
+                and math.isfinite(depths[index])
+            ):
+                shadow_word = _pack_zword_from_depth(depths[index])
+                shadow_z_words[index * 2] = shadow_word & 0xFF
+                shadow_z_words[index * 2 + 1] = (shadow_word >> 8) & 0xFF
+                shadow_written += 1
+
+        if not written:
+            raise RuntimeError("No valid VID-Z samples could be serialized")
+        if not shadow_written:
+            raise RuntimeError(
+                "Position/Depth passes produced no valid shadow samples. "
+                "Check the render engine and material alpha threshold."
+            )
+
         warnings = []
+        if invalid_visible_count:
+            warnings.append(
+                f"Position/Depth passes had no valid sample for {invalid_visible_count} Combined-visible pixel(s). "
+                "These pixels were excluded from VID shadow geometry rather than assigned a fabricated height."
+            )
         if nearest_count:
             warnings.append(
-                f"Position pass edge cleanup filled {nearest_count} visible pixel(s) from neighbouring samples."
+                f"Inline VID-Z edge cleanup filled {nearest_count} pixel(s) from neighbouring samples; "
+                "these replacements were not used for VID shadow points."
             )
         if fallback_count:
             warnings.append(
-                f"Position pass filled {fallback_count} visible pixel(s) with average projected height."
-            )
-        if invalid_visible_count:
-            warnings.append(
-                f"Position pass contained {invalid_visible_count} non-finite visible sample(s); edge cleanup was applied."
+                f"Inline VID-Z filled {fallback_count} unresolved pixel(s) with average projected height; "
+                "these replacements were not used for VID shadow points."
             )
         if min_word == max_word:
             warnings.append("VID-Z Position data is flat over visible pixels; check object world Z coordinates.")
@@ -785,12 +889,13 @@ def finish_position_pass_capture(
             width=width,
             height=height,
             z_words=z_words,
+            shadow_z_words=shadow_z_words,
             warnings=warnings,
             near=float(getattr(camera.data, "clip_start", 0.0)),
             far=float(getattr(camera.data, "clip_end", 0.0)),
             min_z_word=min_word if written else 0,
             max_z_word=max_word if written else 0,
-            method="cycles-world-position-pass",
+            method="cycles-world-position-and-depth-pass-validated-shadow-mask",
         )
     finally:
         _cleanup_position_pass_capture(session)

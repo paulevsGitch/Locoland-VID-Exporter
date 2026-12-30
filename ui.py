@@ -133,7 +133,26 @@ class LocolandVID_PT_exporter:
         row = controls.row(align=True)
         row.prop(settings, "lighting_direct_energy", text="Strength")
         row.prop(settings, "lighting_direct_angle", text="Angle")
-        controls.prop(settings, "lighting_direct_shadow", text="Shadows")
+        controls.prop(settings, "lighting_direct_shadow", text="Sun Shadows")
+
+        controls.separator(factor=1.1)
+        shadow_box = controls.box()
+        shadow_column = shadow_box.column(align=True)
+        shadow_column.label(text="VID Shadow Points", icon="MODIFIER")
+        shadow_column.prop(settings, "shadow_mode", text="Mode")
+        mode = str(getattr(settings, "shadow_mode", "NONE"))
+        if mode in {"ALPHA_BASED", "SHADOW_VOLUME"}:
+            shadow_column.prop(settings, "shadowcaster_object", text="Shadowcaster")
+            if mode == "ALPHA_BASED":
+                shadow_column.label(
+                    text="Rendered separately using Alpha / Position / Depth",
+                    icon="RENDER_STILL",
+                )
+            else:
+                shadow_column.label(
+                    text="Uses evaluated geometry and instances; simplified Shadowcaster recommended",
+                    icon="MESH_DATA",
+                )
 
 
 def make_classes():

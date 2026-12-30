@@ -170,8 +170,8 @@ def _look_at_local_point(obj, point):
 
 def camera_config_from_settings(settings=None) -> dict:
     """Return the one Locoland camera configuration, with optional user offsets."""
-    distance = max(0.01, float(getattr(settings, "camera_distance", 64.9448))) if settings is not None else 64.9448
-    height = float(getattr(settings, "camera_height", 76.0406)) if settings is not None else 76.0406
+    distance = max(0.01, float(getattr(settings, "camera_distance", 176.0))) if settings is not None else 176.0
+    height = float(getattr(settings, "camera_height", 176.0)) if settings is not None else 176.0
     target_z = float(getattr(settings, "camera_target_z", 0.0)) if settings is not None else 0.0
     ortho = max(0.01, float(getattr(settings, "camera_ortho_scale", LOCOLAND_CAMERA_ORTHO_SCALE))) if settings is not None else LOCOLAND_CAMERA_ORTHO_SCALE
     yaw_deg = float(getattr(settings, "camera_yaw_offset_deg", 0.0)) if settings is not None else 0.0
@@ -188,8 +188,8 @@ def camera_config_from_settings(settings=None) -> dict:
     }
 
 DEFAULT_CAMERA_SETTINGS = {
-    "camera_height": 76.0406,
-    "camera_distance": 64.9448,
+    "camera_height": 176.0,
+    "camera_distance": 176.0,
     "camera_target_z": 0.0,
     "camera_ortho_scale": 5.0,
     "camera_shift_x": 0.0,
@@ -199,7 +199,7 @@ DEFAULT_CAMERA_SETTINGS = {
 DEFAULT_SUN_SETTINGS = {
     # Direction from the sprite toward the Sun. Aiming at the pivot origin makes
     # the Sun rays travel in the opposite direction, from the left/viewer side.
-    "lighting_direct_location": (-0.49, -0.35, 0.80),
+    "lighting_direct_location": (-100.0, -100.0, 188.694),
     "lighting_direct_target": (0.0, 0.0, 0.0),
     "lighting_direct_energy": 5.0,
     "lighting_direct_angle": math.radians(2.5),
@@ -702,7 +702,7 @@ def apply_locoland_lighting(context):
 
     Position and aim are local to the camera pivot. No fill lights, world
     overrides, lighting profiles, AO presets, or secondary shadow controls are
-    created or changed. The single Shadows property maps directly to
+    created or changed. The Sun Shadows property maps directly to
     ``Sun.data.use_shadow``.
     """
     import bpy
@@ -735,7 +735,7 @@ def apply_locoland_lighting(context):
     except Exception:
         pass
     sun.location = tuple(float(v) for v in getattr(
-        settings, "lighting_direct_location", (-0.49, -0.35, 0.80)
+        settings, "lighting_direct_location", (-100.0, -100.0, 188.694)
     ))
     _look_at_local_point(sun, tuple(float(v) for v in getattr(
         settings, "lighting_direct_target", (0.0, 0.0, 0.0)

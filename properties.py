@@ -15,6 +15,17 @@ def _log_property_exception(operation, exception, settings=None):
         # Diagnostics must never replace the original property-update exception.
         pass
 
+def _on_export_mode_changed(self, _context):
+    """Choose the default VID shadow algorithm when the export preset changes."""
+    try:
+        self.shadow_mode = (
+            "SHADOW_VOLUME"
+            if str(self.export_mode) == "UNIT_MONSTER_VIDZ"
+            else "NONE"
+        )
+    except Exception as exc:
+        _log_property_exception("VID shadow-mode preset default update", exc, self)
+
 
 def register_fps_sync():
     """Watch scene FPS changes and mirror them to VID frame duration fields."""
@@ -333,7 +344,7 @@ def register_props():
     )
 
     class LocolandVIDExportSettings(bpy.types.PropertyGroup):
-        export_mode: EnumProperty(name="Export Preset", items=enum_items_export_modes(), default="UNIT_MONSTER_VIDZ", description="Choose one of the two supported Locoland VID sprite formats.")
+        export_mode: EnumProperty(name="Export Preset", items=enum_items_export_modes(), default="UNIT_MONSTER_VIDZ", description="Choose one of the two supported Locoland VID sprite formats.", update=_on_export_mode_changed)
         pixel_format: EnumProperty(
             name="Pixel Format",
             items=(
@@ -355,6 +366,20 @@ def register_props():
         frame_speed: IntProperty(name="Frame Speed (ms)", default=42, min=1, max=10000, update=_on_framespeed_changed)
         direction: IntProperty(name="Direction", default=1, min=1, max=32)
         zbuffer: BoolProperty(name="Inline VID-Z / 0x001D", default=False, description="Locoland inline per-pixel depth words inside DATA. Gameplay volume still comes from OBJECTS.INI SizeXYZ/MoveMask/Property.")
+        shadow_mode: EnumProperty(
+            name="VID Shadow Mode",
+            items=(
+                ("NONE", "None", "Do not generate or write VID shadow points", 0),
+                ("ALPHA_BASED", "Alpha-Based", "Generate reliable shadow points from validated rendered Alpha, Position and Depth buffers", 1),
+                ("SHADOW_VOLUME", "Shadow Volume", "Extract silhouette edges from evaluated source geometry; a simplified Shadowcaster is recommended for dense models", 2),
+            ),
+            default="SHADOW_VOLUME",
+            description="Select how VID shadow points are generated",
+        )
+        shadowcaster_object: PointerProperty(
+            name="Shadowcaster Object", type=bpy.types.Object,
+            description="Optional simplified shadow source. Alpha-Based renders it in an isolated Position/Depth pass; Shadow Volume extracts silhouette edges directly from its evaluated geometry and Geometry Nodes instances.",
+        )
         render_size_preset: EnumProperty(name="VID Size", items=size_items, default="120x120", update=_on_size_preset_changed)
         render_width: IntProperty(name="Width", default=120, min=1, max=4096, update=_on_render_size_changed)
         render_height: IntProperty(name="Height", default=120, min=1, max=4096, update=_on_render_size_changed)
@@ -370,8 +395,8 @@ def register_props():
         )
         animation_overwrite_output: BoolProperty(name="Overwrite Output VID", default=True, description="Replace the selected output VID after the complete animation has rendered")
         camera_ortho_scale: FloatProperty(name="Zoom", default=5.0, min=0.01, max=1000.0, soft_min=1.0, soft_max=10.0, description="Orthographic scale. Smaller value zooms in and increases projected sprite size", update=_on_camera_setting_changed)
-        camera_distance: FloatProperty(name="Distance", default=64.9448, min=0.01, max=1000.0, soft_min=1.0, soft_max=20.0, description="Camera local distance from target along -Y", update=_on_camera_setting_changed)
-        camera_height: FloatProperty(name="Height", default=76.0406, min=-1000.0, max=1000.0, soft_min=0.0, soft_max=20.0, description="Camera local height. Higher values show more top/isometric view", update=_on_camera_setting_changed)
+        camera_distance: FloatProperty(name="Distance", default=176.0, min=0.01, max=1000.0, soft_min=1.0, soft_max=250.0, description="Camera local distance from target along -Y", update=_on_camera_setting_changed)
+        camera_height: FloatProperty(name="Height", default=176.0, min=-1000.0, max=1000.0, soft_min=0.0, soft_max=250.0, description="Camera local height. Higher values show more top/isometric view", update=_on_camera_setting_changed)
         camera_target_z: FloatProperty(name="Target Z", default=0.0, min=-1000.0, max=1000.0, soft_min=-2.0, soft_max=5.0, description="Camera target height inside the Locoland camera pivot", update=_on_camera_setting_changed)
         camera_shift_x: FloatProperty(name="Frame X", default=0.0, min=-2.0, max=2.0, soft_min=-0.25, soft_max=0.25, description="Camera frame horizontal anchor. Use only for matching original Max/VidViewer sprite placement without moving the model", update=_on_camera_setting_changed)
         camera_shift_y: FloatProperty(name="Frame Y", default=0.0, min=-2.0, max=2.0, soft_min=-0.25, soft_max=0.25, description="Camera frame vertical anchor. Use only for matching original Max/VidViewer sprite placement without moving the model", update=_on_camera_setting_changed)
@@ -392,9 +417,9 @@ def register_props():
 
 
         # One Sun light. Position and aim are local to LocolandCameraPivot.
-        # The Shadows checkbox maps directly to the Sun datablock's use_shadow.
+        # The Sun Shadows checkbox maps directly to the Sun datablock's use_shadow.
         lighting_direct_location: FloatVectorProperty(
-            name="Position", size=3, default=(-0.49, -0.35, 0.80), subtype="XYZ",
+            name="Position", size=3, default=(-100.0, -100.0, 188.694), subtype="XYZ",
             description="Sun position in camera-pivot local coordinates",
             update=_on_lighting_setting_changed,
         )
@@ -417,7 +442,7 @@ def register_props():
             update=_on_lighting_setting_changed,
         )
         lighting_direct_shadow: BoolProperty(
-            name="Shadows", default=True,
+            name="Sun Shadows", default=True,
             description="Enable or disable shadows on the Locoland Sun light",
             update=_on_lighting_setting_changed,
         )
@@ -443,6 +468,42 @@ def register_props():
     bpy.utils.register_class(LocolandVIDExportSettings)
     bpy.types.Scene.locoland_vid_export = PointerProperty(type=LocolandVIDExportSettings)
 
+    def _migrate_untouched_v130_defaults(settings):
+        """Promote old untouched calibration values once, preserving later edits."""
+        migration_key = "_locoland_v130_default_calibration_migrated"
+        try:
+            if bool(settings.get(migration_key, False)):
+                return
+        except Exception:
+            pass
+
+        try:
+            if abs(float(settings.camera_height) - 76.0406) < 1.0e-4:
+                settings.camera_height = 176.0
+            if abs(float(settings.camera_distance) - 64.9448) < 1.0e-4:
+                settings.camera_distance = 176.0
+        except Exception as migration_exc:
+            _log_property_exception("Camera default migration", migration_exc, settings)
+
+        try:
+            location = tuple(float(value) for value in settings.lighting_direct_location)
+            old_positions = (
+                (-0.49, -0.35, 0.80),
+                (-1.35, -4.95, 8.10),
+            )
+            if any(
+                len(location) == 3 and all(abs(a - b) < 1.0e-4 for a, b in zip(location, old))
+                for old in old_positions
+            ):
+                settings.lighting_direct_location = (-100.0, -100.0, 188.694)
+        except Exception as migration_exc:
+            _log_property_exception("Sun-position default migration", migration_exc, settings)
+
+        try:
+            settings[migration_key] = True
+        except Exception:
+            pass
+
     # Migrate the former Scene pointer-property key once. This keeps scene files
     # created by older AS1-named builds usable without retaining the old API.
     legacy_pointer_key = "as1_vid_export"
@@ -460,7 +521,34 @@ def register_props():
                 _log_property_exception("Render-window preference migration", migration_exc, current)
 
             legacy = scene.get(legacy_pointer_key)
+            try:
+                saved_keys = set(current.keys())
+                legacy_keys = set(legacy.keys()) if legacy else set()
+                if "shadow_mode" not in saved_keys:
+                    if "shadow_points_enabled" in saved_keys:
+                        current.shadow_mode = (
+                            "ALPHA_BASED" if bool(current.get("shadow_points_enabled")) else "NONE"
+                        )
+                    elif "shadow_points_enabled" in legacy_keys:
+                        current.shadow_mode = (
+                            "ALPHA_BASED" if bool(legacy.get("shadow_points_enabled")) else "NONE"
+                        )
+                    else:
+                        saved_mode = legacy.get("export_mode", current.export_mode) if legacy else current.export_mode
+                        current.shadow_mode = (
+                            "SHADOW_VOLUME"
+                            if str(saved_mode) in {"UNIT_MONSTER_VIDZ", "UNIT", "OBJECT_WITH_Z"}
+                            else "NONE"
+                        )
+                try:
+                    if "shadow_points_enabled" in current.keys():
+                        del current["shadow_points_enabled"]
+                except Exception:
+                    pass
+            except Exception as migration_exc:
+                _log_property_exception("VID shadow-mode preference migration", migration_exc, current)
             if not legacy:
+                _migrate_untouched_v130_defaults(current)
                 continue
             for key in legacy.keys():
                 if hasattr(current, key):
@@ -479,14 +567,12 @@ def register_props():
                 _log_property_exception("Legacy render-window preference migration", migration_exc, current)
             # Promote untouched pre-Locoland defaults to the current developer
             # defaults, while preserving any user-customized values.
-            old_location = tuple(float(v) for v in getattr(current, "lighting_direct_location", ()))
             old_target = tuple(float(v) for v in getattr(current, "lighting_direct_target", ()))
-            if len(old_location) == 3 and all(abs(a - b) < 1.0e-5 for a, b in zip(old_location, (-1.35, -4.95, 8.10))):
-                current.lighting_direct_location = (-0.49, -0.35, 0.80)
             if len(old_target) == 3 and all(abs(a - b) < 1.0e-5 for a, b in zip(old_target, (0.0, -0.18, 0.66))):
                 current.lighting_direct_target = (0.0, 0.0, 0.0)
             if abs(float(getattr(current, "lighting_direct_energy", 5.0)) - 3.10) < 1.0e-5:
                 current.lighting_direct_energy = 5.0
+            _migrate_untouched_v130_defaults(current)
             try:
                 del scene[legacy_pointer_key]
             except Exception:
